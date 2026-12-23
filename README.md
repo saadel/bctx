@@ -41,7 +41,19 @@ bctx slice <target> [-m max_tokens] [-p path] [--db path] # Definition + callers
 bctx impact <file_or_symbol> [-p path] [--db db_path]     # Transitive downstream files, symbols, and tests
 bctx search <query> [-l limit] [-p path] [--db db_path]   # Hybrid FTS5 + BM25 + exact/trigram search
 bctx mcp [-p path] [--db db_path]                         # Run JSON-RPC 2.0 MCP server over stdio
+bctx ui [-p path] [--db db_path] [--port 4321]            # Launch local web UI dashboard on 127.0.0.1:<port>
 ```
+
+### Local Web UI (`bctx ui`)
+
+`bctx ui` embeds a single-page dark-mode dashboard served directly by Blood's `pkg/http` (`127.0.0.1:<port>`, default `4321`) with zero external frontend build steps or OS graphics dependencies:
+
+- **Top bar:** Repository path, file/symbol/edge counts, database size, **Re-index** button with live ms timing, and cumulative **Tokens Saved** counter.
+- **Search & Slice Inspector:** Instant `fast_search` results with click-to-inspect `context_slice` view showing `tokens_served` vs. `raw_tokens_estimate`.
+- **Interactive Impact Graph:** Inline SVG node-edge graph of callers, callees, and downstream test files from `/api/impact`.
+- **Live MCP & CLI Feed:** Auto-polling (every 2s) telemetry table recorded in `.bctx/index.db` (`telemetry` table, SQLite WAL mode with `busy_timeout=5000` for concurrent `bctx mcp` writes and `bctx ui` reads).
+
+JSON API endpoints: `GET /api/stats`, `GET /api/telemetry?limit=50`, `GET /api/search?q=<query>&limit=25`, `GET /api/slice?target=<symbol>&max_tokens=2000`, `GET /api/impact?target=<file_or_symbol>`, `POST /api/reindex`.
 
 Example output (`bctx slice index_repo -m 350`):
 

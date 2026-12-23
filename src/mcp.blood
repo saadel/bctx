@@ -208,7 +208,7 @@ priv fn args_opt_u64(raw: str, field: str) -> Option<u64> {
 
 /// Handle a single JSON-RPC 2.0 request line.
 /// Returns `.None` for notifications (no response required per spec).
-pub fn handle_mcp_line(repo_root: str, line: str) -> Option<str> needs { std.sys.Fs, sql.Db } {
+pub fn handle_mcp_line(repo_root: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, sql.Db } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return .None
@@ -282,13 +282,19 @@ priv fn dispatch_mcp_tool(
     repo_root: str,
     tool_name: str,
     raw: str,
-) -> McpCallResult needs { std.sys.Fs, sql.Db } {
+) -> McpCallResult needs { std.sys.Fs, std.sys.Clock, sql.Db } {
     if tool_name == "repo_map" {
         let max_tokens = args_opt_u64(raw, "max_tokens") ?? 1500
+        let t0 = std.sys.Clock.now()
         return match (try repo_map(max_tokens)) {
-            .Ok(r) => McpCallResult {
-                content: [McpContent { kind: "text", text: r.text }],
-                isError: false,
+            .Ok(r) => {
+                let lat = elapsed_us(t0, std.sys.Clock.now())
+                let raw_est = (try estimate_repo_raw_tokens()).ok() ?? 0i64
+                record_telemetry_safe("repo_map", "max_tokens=${max_tokens}", lat, r.approx_tokens.to_i64(), raw_est)
+                McpCallResult {
+                    content: [McpContent { kind: "text", text: r.text }],
+                    isError: false,
+                }
             },
             .Err(e) => McpCallResult {
                 content: [McpContent { kind: "text", text: "repo_map error: ${e}" }],
@@ -305,10 +311,16 @@ priv fn dispatch_mcp_tool(
             }
         }
         let max_tokens = args_opt_u64(raw, "max_tokens") ?? 1200
+        let t0 = std.sys.Clock.now()
         return match (try context_slice(repo_root, target, max_tokens)) {
-            .Ok(r) => McpCallResult {
-                content: [McpContent { kind: "text", text: r.text }],
-                isError: false,
+            .Ok(r) => {
+                let lat = elapsed_us(t0, std.sys.Clock.now())
+                let raw_est = (try estimate_slice_raw_tokens(r)).ok() ?? 0i64
+                record_telemetry_safe("context_slice", target, lat, r.approx_tokens.to_i64(), raw_est)
+                McpCallResult {
+                    content: [McpContent { kind: "text", text: r.text }],
+                    isError: false,
+                }
             },
             .Err(e) => McpCallResult {
                 content: [McpContent { kind: "text", text: "context_slice error: ${e}" }],
@@ -324,10 +336,17 @@ priv fn dispatch_mcp_tool(
                 isError: true,
             }
         }
+        let t0 = std.sys.Clock.now()
         return match (try impact_radius(target)) {
-            .Ok(r) => McpCallResult {
-                content: [McpContent { kind: "text", text: r.text }],
-                isError: false,
+            .Ok(r) => {
+                let lat = elapsed_us(t0, std.sys.Clock.now())
+                let raw_est = (try estimate_impact_raw_tokens(r)).ok() ?? 0i64
+                let served = approx_tokens(r.text).to_i64()
+                record_telemetry_safe("impact_radius", target, lat, served, raw_est)
+                McpCallResult {
+                    content: [McpContent { kind: "text", text: r.text }],
+                    isError: false,
+                }
             },
             .Err(e) => McpCallResult {
                 content: [McpContent { kind: "text", text: "impact_radius error: ${e}" }],
@@ -344,10 +363,17 @@ priv fn dispatch_mcp_tool(
             }
         }
         let limit = args_opt_u64(raw, "limit") ?? 15
+        let t0 = std.sys.Clock.now()
         return match (try fast_search(q, limit)) {
-            .Ok(r) => McpCallResult {
-                content: [McpContent { kind: "text", text: r.text }],
-                isError: false,
+            .Ok(r) => {
+                let lat = elapsed_us(t0, std.sys.Clock.now())
+                let raw_est = (try estimate_search_raw_tokens(r)).ok() ?? 0i64
+                let served = approx_tokens(r.text).to_i64()
+                record_telemetry_safe("fast_search", q, lat, served, raw_est)
+                McpCallResult {
+                    content: [McpContent { kind: "text", text: r.text }],
+                    isError: false,
+                }
             },
             .Err(e) => McpCallResult {
                 content: [McpContent { kind: "text", text: "fast_search error: ${e}" }],
@@ -363,7 +389,7 @@ priv fn dispatch_mcp_tool(
 }
 
 /// Run the stdio JSON-RPC 2.0 MCP server loop until EOF on stdin.
-pub fn run_mcp_server(repo_root: str) needs { std.sys.Fs, std.sys.Stdio, sql.Db } fails { std.sys.IoError } {
+pub fn run_mcp_server(repo_root: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, sql.Db } fails { std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     loop {

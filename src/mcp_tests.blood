@@ -68,5 +68,12 @@ test "mcp initialize, tools/list, tools/call, notifications, and error handling"
         // parse error returns -32700
         let parse_err = handle_mcp_line("/repo", "not json") ?? ""
         assert parse_err.contains("-32700")
+
+        // verify all 4 MCP tool calls were recorded in telemetry
+        let tel_rows = list_recent_telemetry(10)?
+        assert tel_rows.len() == 4
+        let summary = get_telemetry_summary()?
+        assert summary.total_calls == 4
+        assert summary.total_raw_tokens > 0
     }
 }

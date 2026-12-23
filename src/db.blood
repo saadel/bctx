@@ -91,9 +91,59 @@ pub struct DbCounts {
     pub edges: i64,
 }
 
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct TelemetryRow {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub tool: str,
+    pub target: str,
+    pub latency_us: i64,
+    pub tokens_served: i64,
+    pub raw_tokens_estimate: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct TelemetrySummaryRow {
+    pub total_calls: i64,
+    pub total_served: i64,
+    pub total_raw: i64,
+    pub total_latency_us: i64,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct TelemetrySummary {
+    pub total_calls: i64,
+    pub total_tokens_served: i64,
+    pub total_raw_tokens: i64,
+    pub total_tokens_saved: i64,
+    pub avg_latency_us: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct LangCountRow {
+    pub lang: str,
+    pub file_count: i64,
+    pub total_bytes: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct SumRow {
+    pub total: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct FileSizeRow {
+    pub path: str,
+    pub size: i64,
+}
+
 /// Initialize the `bctx` SQLite schema, indexes, FTS5 table, and triggers.
+/// Enables WAL mode and a 5s busy timeout so concurrent `bctx mcp` writers and
+/// `bctx ui` readers share `.bctx/index.db` without `SQLITE_BUSY`.
 pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
+        PRAGMA journal_mode=WAL;
+        PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS files (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT NOT NULL UNIQUE,
@@ -151,6 +201,16 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             INSERT INTO fts_symbols(rowid, name, signature, file_path)
             VALUES (new.id, new.name, new.signature, new.file_path);
         END;
+        CREATE TABLE IF NOT EXISTS telemetry (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms INTEGER NOT NULL,
+            tool TEXT NOT NULL,
+            target TEXT NOT NULL,
+            latency_us INTEGER NOT NULL,
+            tokens_served INTEGER NOT NULL,
+            raw_tokens_estimate INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry(ts_ms DESC);
     """)?
 }
 
@@ -436,6 +496,79 @@ pub fn list_ref_counts() -> Vec<RefCountRow> needs { sql.Db } fails { sql.Error 
 pub fn list_all_file_edges() -> Vec<FileEdgeRow> needs { sql.Db } fails { sql.Error } {
     sql.query_as<FileEdgeRow>(
         "SELECT f.path AS src_path, e.src_symbol, e.dst_name, e.edge_kind, f.is_test FROM edges e JOIN files f ON f.id = e.src_file_id ORDER BY f.path, e.src_symbol",
+        [],
+    )?
+}
+
+/// Record a single tool invocation in the `telemetry` table.
+pub fn record_telemetry(
+    ts_ms: i64,
+    tool: str,
+    target: str,
+    latency_us: i64,
+    tokens_served: i64,
+    raw_tokens_estimate: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = db_exec(
+        "INSERT INTO telemetry(ts_ms, tool, target, latency_us, tokens_served, raw_tokens_estimate) VALUES(?, ?, ?, ?, ?, ?)",
+        [
+            sql.int(ts_ms),
+            sql.text(tool),
+            sql.text(target),
+            sql.int(latency_us),
+            sql.int(tokens_served),
+            sql.int(raw_tokens_estimate),
+        ],
+    )?
+}
+
+/// Load the most recent `limit` telemetry rows ordered newest-first.
+pub fn list_recent_telemetry(limit: i64) -> Vec<TelemetryRow> needs { sql.Db } fails { sql.Error } {
+    let lim = if limit <= 0 { 50i64 } else if limit > 500 { 500i64 } else { limit }
+    sql.query_as<TelemetryRow>(
+        "SELECT id, ts_ms, tool, target, latency_us, tokens_served, raw_tokens_estimate FROM telemetry ORDER BY id DESC LIMIT ?",
+        [sql.int(lim)],
+    )?
+}
+
+/// Return cumulative telemetry stats (tokens saved and average latency).
+pub fn get_telemetry_summary() -> TelemetrySummary needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<TelemetrySummaryRow>(
+        "SELECT COUNT(*) AS total_calls, COALESCE(SUM(tokens_served), 0) AS total_served, COALESCE(SUM(raw_tokens_estimate), 0) AS total_raw, COALESCE(SUM(latency_us), 0) AS total_latency_us FROM telemetry",
+        [],
+    )?
+    let saved = if row.total_raw > row.total_served { row.total_raw - row.total_served } else { 0i64 }
+    let avg_lat = if row.total_calls > 0 { row.total_latency_us / row.total_calls } else { 0i64 }
+    TelemetrySummary {
+        total_calls: row.total_calls,
+        total_tokens_served: row.total_served,
+        total_raw_tokens: row.total_raw,
+        total_tokens_saved: saved,
+        avg_latency_us: avg_lat,
+    }
+}
+
+/// Return per-language file count and byte totals for the dashboard stats.
+pub fn get_lang_breakdown() -> Vec<LangCountRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<LangCountRow>(
+        "SELECT lang, COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS total_bytes FROM files GROUP BY lang ORDER BY file_count DESC, lang ASC",
+        [],
+    )?
+}
+
+/// Return the total size in bytes across all indexed files.
+pub fn get_total_file_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<SumRow>(
+        "SELECT COALESCE(SUM(size), 0) AS total FROM files",
+        [],
+    )?
+    row.total
+}
+
+/// Return `(path, size)` for all indexed files (used for raw token estimates).
+pub fn list_file_sizes() -> Vec<FileSizeRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FileSizeRow>(
+        "SELECT path, size FROM files",
         [],
     )?
 }

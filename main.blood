@@ -52,6 +52,14 @@ pub enum BctxCli {
         @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
         db: str = "",
     },
+    Ui {
+        @cli.Command(short: "p", help: "Repository path")
+        path: str = ".",
+        @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
+        db: str = "",
+        @cli.Command(help: "Local port to bind on 127.0.0.1 (defaults to 4321)")
+        port: u64 = 4321,
+    },
 }
 
 priv fn ensure_db_dir(repo_root: str, db_override: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -88,7 +96,7 @@ priv fn ensure_indexed_if_empty(repo_root: str) needs { std.sys.Fs, sql.Db } fai
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let argv = std.os.args()
     let spec = cli.root("bctx", "Local codebase context engine for AI coding agents")
     BctxCli.spec(mut spec, cli.ROOT_CMD)
@@ -128,7 +136,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 let db_path = ensure_db_dir(path, db)?
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     ensure_indexed_if_empty(path)?
+                    let t0 = std.sys.Clock.now()
                     let r = repo_map(max_tokens)?
+                    let lat = elapsed_us(t0, std.sys.Clock.now())
+                    let raw_est = (try estimate_repo_raw_tokens()).ok() ?? 0i64
+                    record_telemetry_safe("repo_map", "max_tokens=${max_tokens}", lat, r.approx_tokens.to_i64(), raw_est)
                     let _ = try std.sys.Stdio.write_out("${r.text}")
                     if !r.text.ends_with("\n") {
                         let _ = try std.sys.Stdio.write_out("\n")
@@ -151,7 +163,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 let db_path = ensure_db_dir(path, db)?
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     ensure_indexed_if_empty(path)?
+                    let t0 = std.sys.Clock.now()
                     let r = context_slice(path, target, max_tokens)?
+                    let lat = elapsed_us(t0, std.sys.Clock.now())
+                    let raw_est = (try estimate_slice_raw_tokens(r)).ok() ?? 0i64
+                    record_telemetry_safe("context_slice", target, lat, r.approx_tokens.to_i64(), raw_est)
                     let _ = try std.sys.Stdio.write_out("${r.text}")
                     if !r.text.ends_with("\n") {
                         let _ = try std.sys.Stdio.write_out("\n")
@@ -174,7 +190,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 let db_path = ensure_db_dir(path, db)?
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     ensure_indexed_if_empty(path)?
+                    let t0 = std.sys.Clock.now()
                     let r = impact_radius(target)?
+                    let lat = elapsed_us(t0, std.sys.Clock.now())
+                    let raw_est = (try estimate_impact_raw_tokens(r)).ok() ?? 0i64
+                    let served = approx_tokens(r.text).to_i64()
+                    record_telemetry_safe("impact_radius", target, lat, served, raw_est)
                     let _ = try std.sys.Stdio.write_out("${r.text}")
                     0u8
                 }
@@ -194,7 +215,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 let db_path = ensure_db_dir(path, db)?
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     ensure_indexed_if_empty(path)?
+                    let t0 = std.sys.Clock.now()
                     let r = fast_search(query, limit)?
+                    let lat = elapsed_us(t0, std.sys.Clock.now())
+                    let raw_est = (try estimate_search_raw_tokens(r)).ok() ?? 0i64
+                    let served = approx_tokens(r.text).to_i64()
+                    record_telemetry_safe("fast_search", query, lat, served, raw_est)
                     let _ = try std.sys.Stdio.write_out("${r.text}")
                     if !r.text.ends_with("\n") {
                         let _ = try std.sys.Stdio.write_out("\n")
@@ -227,6 +253,40 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 }
                 db_err => {
                     std.sys.Stdio.eprintln("bctx mcp failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+        .Ui { path, db, port } => {
+            if port == 0 || port > 65535 {
+                std.sys.Stdio.eprintln("bctx ui failed: port must be between 1 and 65535")
+                return 1u8
+            }
+            try {
+                let db_path = ensure_db_dir(path, db)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ensure_indexed_if_empty(path)?
+                    try {
+                        run_ui_server(path, db_path, port.to_u16())?
+                        0u8
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("bctx ui failed: server I/O error")
+                            1u8
+                        }
+                        rc => {
+                            std.sys.Stdio.eprintln("bctx ui failed: ${rc}")
+                            1u8
+                        }
+                    }
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx ui failed: I/O error")
+                    1u8
+                }
+                db_err => {
+                    std.sys.Stdio.eprintln("bctx ui failed: ${db_err}")
                     1u8
                 }
             }

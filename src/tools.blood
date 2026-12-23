@@ -53,6 +53,55 @@ pub struct ImpactRadiusResult {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct GraphNode {
+    pub id: str,
+    pub label: str,
+    pub kind: str,
+    pub file_path: str,
+    pub is_test: bool,
+    pub hop: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GraphEdge {
+    pub from: str,
+    pub to: str,
+    pub kind: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImpactGraphResult {
+    pub target: str,
+    pub hops_traversed: u64,
+    pub downstream_files: Vec<str>,
+    pub downstream_symbols: Vec<str>,
+    pub test_files: Vec<str>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub raw_tokens_estimate: i64,
+    pub tokens_served: i64,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContextSliceApiResult {
+    pub query: str,
+    pub found: bool,
+    pub symbol: str,
+    pub file_path: str,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub callers: Vec<str>,
+    pub callees: Vec<str>,
+    pub referenced_types: Vec<str>,
+    pub max_tokens: u64,
+    pub approx_tokens: u64,
+    pub raw_tokens_estimate: i64,
+    pub truncated: bool,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
 pub struct SearchHit {
     pub name: str,
     pub kind: str,
@@ -875,6 +924,329 @@ pub fn fast_search(query: str, limit: u64) -> SearchResult needs { sql.Db } fail
         query: query.clone(),
         total_hits,
         hits,
+        text,
+    }
+}
+
+/// Convert a byte count to an approximate token count (~4 bytes/token).
+pub fn bytes_to_tokens(total_bytes: i64) -> i64 {
+    if total_bytes <= 0 { 0i64 } else { (total_bytes + 3) / 4 }
+}
+
+/// Compute elapsed microseconds between two monotonic `std.sys.Clock.now()` readings.
+pub fn elapsed_us(t0: u64, t1: u64) -> i64 {
+    if t1 > t0 { ((t1 - t0) / 1000).to_i64() } else { 0i64 }
+}
+
+/// Current UTC epoch time in milliseconds.
+pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// Best-effort telemetry write so logging never breaks a CLI or MCP tool invocation.
+pub fn record_telemetry_safe(
+    tool: str,
+    target: str,
+    latency_us: i64,
+    tokens_served: i64,
+    raw_tokens_estimate: i64,
+) needs { std.sys.Clock, sql.Db } {
+    let ts_ms = now_epoch_ms()
+    let _ = try record_telemetry(ts_ms, tool, target, latency_us, tokens_served, raw_tokens_estimate)
+}
+
+/// Sum unique file sizes (in bytes) from the index for a list of repository-relative paths.
+pub fn estimate_files_raw_tokens(paths: [str]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let seen: Set<str> = Set.new()
+    let total_bytes: i64 = 0
+    for p in paths {
+        if !p.is_empty() && seen.insert(p.clone()) {
+            if get_file_by_path(p)? is .Some(row) {
+                total_bytes += row.size
+            }
+        }
+    }
+    bytes_to_tokens(total_bytes)
+}
+
+/// Estimate raw tokens for `repo_map` (all indexed files).
+pub fn estimate_repo_raw_tokens() -> i64 needs { sql.Db } fails { sql.Error } {
+    bytes_to_tokens(get_total_file_bytes()?)
+}
+
+/// Extract file path from `"sym (path/to/file)"` formatted strings.
+priv fn extract_paren_path(entry: str) -> str {
+    let open_opt: Option<u64> = .None
+    let i = entry.len()
+    while i > 0 {
+        i -= 1
+        if entry.byte(i) == '(' {
+            open_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(open_idx) = open_opt else { return "" }
+    if entry.len() > open_idx + 2 && entry.byte(entry.len() - 1) == ')' {
+        entry[(open_idx + 1)..(entry.len() - 1)].clone()
+    } else {
+        ""
+    }
+}
+
+/// Estimate raw tokens for `context_slice` (target file + unique caller files).
+pub fn estimate_slice_raw_tokens(r: ContextSliceResult) -> i64 needs { sql.Db } fails { sql.Error } {
+    let paths: Vec<str> = []
+    if !r.file_path.is_empty() {
+        paths.push(r.file_path.clone())
+    }
+    for c in r.callers {
+        let p = extract_paren_path(c)
+        if !p.is_empty() {
+            paths.push(p)
+        }
+    }
+    for cn in r.callees {
+        let defs = find_symbols_exact(cn)?
+        if !defs.is_empty() {
+            paths.push(defs[0].file_path.clone())
+        }
+    }
+    for tn in r.referenced_types {
+        let defs = find_symbols_exact(tn)?
+        if !defs.is_empty() {
+            paths.push(defs[0].file_path.clone())
+        }
+    }
+    estimate_files_raw_tokens(paths)?
+}
+
+/// Estimate raw tokens for `impact_radius` (matched target file + downstream files + test files).
+pub fn estimate_impact_raw_tokens(r: ImpactRadiusResult) -> i64 needs { sql.Db } fails { sql.Error } {
+    let paths: Vec<str> = []
+    let norm = normalize_rel_path(r.target)
+    if get_file_by_path(norm)? is .Some(row) {
+        paths.push(row.path)
+    } else {
+        let defs = find_symbols_exact(r.target)?
+        for d in defs {
+            paths.push(d.file_path.clone())
+        }
+    }
+    for p in r.downstream_files { paths.push(p.clone()) }
+    for t in r.test_files { paths.push(t.clone()) }
+    estimate_files_raw_tokens(paths)?
+}
+
+/// Estimate raw tokens for `fast_search` (unique files touched by returned hits).
+pub fn estimate_search_raw_tokens(r: SearchResult) -> i64 needs { sql.Db } fails { sql.Error } {
+    let paths: Vec<str> = []
+    for h in r.hits {
+        paths.push(h.file_path.clone())
+    }
+    estimate_files_raw_tokens(paths)?
+}
+
+/// Build an interactive impact graph (nodes + edges) for `/api/impact`.
+pub fn impact_graph(file_or_symbol: str) -> ImpactGraphResult needs { sql.Db } fails { sql.Error } {
+    let norm = normalize_rel_path(file_or_symbol)
+    let matched_file_paths: Set<str> = Set.new()
+    let seed_names: Vec<str> = []
+    let visited_names: Set<str> = Set.new()
+
+    let all_files = list_files()?
+    for f in all_files {
+        if f.path == norm || f.path.ends_with("/${norm}") || base_name(f.path) == norm {
+            matched_file_paths.insert(f.path.clone())
+            let stem = strip_ext(base_name(f.path))
+            if !stem.is_empty() && visited_names.insert(stem.clone()) {
+                seed_names.push(stem)
+            }
+            let syms_in_file = list_symbols_for_file(f.path)?
+            for s in syms_in_file {
+                if visited_names.insert(s.name.clone()) {
+                    seed_names.push(s.name.clone())
+                }
+            }
+        }
+    }
+    if visited_names.insert(file_or_symbol.clone()) {
+        seed_names.push(file_or_symbol.clone())
+    }
+
+    let nodes: Vec<GraphNode> = []
+    let edges: Vec<GraphEdge> = []
+    let seen_nodes: Set<str> = Set.new()
+    let seen_edges: Set<str> = Set.new()
+    let max_nodes: u64 = 80
+    let max_edges: u64 = 160
+
+    let target_id = "target:${file_or_symbol}"
+    let target_file = ""
+    let exact_syms = find_symbols_exact(file_or_symbol)?
+    if !exact_syms.is_empty() {
+        target_file = exact_syms[0].file_path.clone()
+    } else if get_file_by_path(norm)? is .Some(fr) {
+        target_file = fr.path.clone()
+    }
+    seen_nodes.insert(target_id.clone())
+    nodes.push(GraphNode {
+        id: target_id.clone(),
+        label: file_or_symbol.clone(),
+        kind: "target",
+        file_path: target_file.clone(),
+        is_test: is_test_path(target_file),
+        hop: 0,
+    })
+
+    // Include direct callees of the target symbol so the graph shows both callers and callees.
+    if !exact_syms.is_empty() {
+        let outgoing = list_outgoing_edges(exact_syms[0].file_id, exact_syms[0].name)?
+        for oe in outgoing {
+            if oe.edge_kind == "call" || oe.edge_kind == "type_ref" {
+                let cid = "callee:${oe.dst_name}"
+                if nodes.len() < max_nodes && seen_nodes.insert(cid.clone()) {
+                    let cdefs = find_symbols_exact(oe.dst_name)?
+                    let cpath = if !cdefs.is_empty() { cdefs[0].file_path.clone() } else { "" }
+                    nodes.push(GraphNode {
+                        id: cid.clone(),
+                        label: oe.dst_name.clone(),
+                        kind: "callee",
+                        file_path: cpath,
+                        is_test: false,
+                        hop: -1,
+                    })
+                }
+                if seen_nodes.contains(cid) && edges.len() < max_edges {
+                    let ek = "${target_id}->${cid}:${oe.edge_kind}"
+                    if seen_edges.insert(ek) {
+                        edges.push(GraphEdge {
+                            from: target_id.clone(),
+                            to: cid,
+                            kind: oe.edge_kind.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let downstream_files_set: Set<str> = Set.new()
+    let downstream_syms_set: Set<str> = Set.new()
+    let test_files_set: Set<str> = Set.new()
+    let frontier_ids: Vec<(str, str)> = []
+    for sn in seed_names {
+        frontier_ids.push((sn.clone(), target_id.clone()))
+    }
+    let hops: u64 = 0
+
+    while !frontier_ids.is_empty() && hops < 6 {
+        let next_frontier: Vec<(str, str)> = []
+        let progressed = false
+        for pair in frontier_ids {
+            let target_name = pair.0
+            let dst_node_id = pair.1
+            let incoming = list_incoming_edges(target_name)?
+            for e in incoming {
+                if matched_file_paths.contains(e.src_path) && hops == 0 && e.src_symbol == target_name {
+                    continue
+                }
+                progressed = true
+                let is_tst = e.is_test != 0 || is_test_path(e.src_path)
+                if is_tst {
+                    test_files_set.insert(e.src_path.clone())
+                } else {
+                    downstream_files_set.insert(e.src_path.clone())
+                }
+                let node_id = if !e.src_symbol.is_empty() && e.src_symbol != "<module>" {
+                    downstream_syms_set.insert("${e.src_symbol} (${e.src_path})")
+                    "sym:${e.src_path}:${e.src_symbol}"
+                } else {
+                    "file:${e.src_path}"
+                }
+                let node_label = if !e.src_symbol.is_empty() && e.src_symbol != "<module>" {
+                    e.src_symbol.clone()
+                } else {
+                    base_name(e.src_path)
+                }
+                let node_kind = if is_tst {
+                    "test"
+                } else if !e.src_symbol.is_empty() && e.src_symbol != "<module>" {
+                    "symbol"
+                } else {
+                    "file"
+                }
+                if nodes.len() < max_nodes && seen_nodes.insert(node_id.clone()) {
+                    nodes.push(GraphNode {
+                        id: node_id.clone(),
+                        label: node_label,
+                        kind: node_kind,
+                        file_path: e.src_path.clone(),
+                        is_test: is_tst,
+                        hop: (hops + 1).to_i64(),
+                    })
+                }
+                if seen_nodes.contains(node_id) && seen_nodes.contains(dst_node_id) && edges.len() < max_edges {
+                    let ek = "${node_id}->${dst_node_id}:${e.edge_kind}"
+                    if seen_edges.insert(ek) {
+                        edges.push(GraphEdge {
+                            from: node_id.clone(),
+                            to: dst_node_id.clone(),
+                            kind: e.edge_kind.clone(),
+                        })
+                    }
+                }
+                if !e.src_symbol.is_empty() && e.src_symbol != "<module>" {
+                    if next_frontier.len() < 256 && visited_names.insert(e.src_symbol.clone()) {
+                        next_frontier.push((e.src_symbol.clone(), node_id))
+                    }
+                }
+            }
+        }
+        if progressed {
+            hops += 1
+        }
+        frontier_ids = next_frontier
+    }
+
+    let downstream_files: Vec<str> = []
+    for p in downstream_files_set.items_view() { downstream_files.push(p.clone()) }
+    downstream_files.sort()
+
+    let downstream_symbols: Vec<str> = []
+    for s in downstream_syms_set.items_view() { downstream_symbols.push(s.clone()) }
+    downstream_symbols.sort()
+
+    let test_files: Vec<str> = []
+    for t in test_files_set.items_view() { test_files.push(t.clone()) }
+    test_files.sort()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("Impact radius for: ${file_or_symbol}\n")
+    out.push_str("Downstream files (${downstream_files.len()}):\n")
+    for p in downstream_files { out.push_str("  - ${p}\n") }
+    out.push_str("Downstream symbols (${downstream_symbols.len()}):\n")
+    for s in downstream_symbols { out.push_str("  - ${s}\n") }
+    out.push_str("Test files (${test_files.len()}):\n")
+    for t in test_files { out.push_str("  - ${t}\n") }
+    let text = try { out.to_str()? } catch { _ => "" }
+
+    let raw_paths: Vec<str> = []
+    if !target_file.is_empty() { raw_paths.push(target_file) }
+    for p in downstream_files { raw_paths.push(p.clone()) }
+    for t in test_files { raw_paths.push(t.clone()) }
+    let raw_est = estimate_files_raw_tokens(raw_paths)?
+    let served = approx_tokens(text).to_i64()
+
+    ImpactGraphResult {
+        target: file_or_symbol.clone(),
+        hops_traversed: hops,
+        downstream_files,
+        downstream_symbols,
+        test_files,
+        nodes,
+        edges,
+        raw_tokens_estimate: raw_est,
+        tokens_served: served,
         text,
     }
 }

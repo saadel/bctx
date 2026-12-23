@@ -1,0 +1,939 @@
+/// Local web UI HTTP server and embedded single-page dashboard for `bctx ui`.
+///
+/// Built directly on Blood's `pkg/http` (`http.App` + `http.serve_with`),
+/// bound strictly to `127.0.0.1:<port>` with zero external build steps,
+/// zero CDN assets, and zero OS graphics dependencies.
+namespace bctx
+
+@derive(std.Json, Eq, Show)
+pub struct UiStatsResponse {
+    pub repo_path: str,
+    pub db_path: str,
+    pub files: i64,
+    pub symbols: i64,
+    pub edges: i64,
+    pub db_size_bytes: i64,
+    pub languages: Vec<LangCountRow>,
+    pub telemetry: TelemetrySummary,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UiTelemetryResponse {
+    pub rows: Vec<TelemetryRow>,
+    pub summary: TelemetrySummary,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UiReindexResponse {
+    pub ok: bool,
+    pub files_seen: u64,
+    pub files_indexed: u64,
+    pub files_unchanged: u64,
+    pub files_removed: u64,
+    pub symbols_total: i64,
+    pub edges_total: i64,
+    pub elapsed_ms: f64,
+    pub stats: UiStatsResponse,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UiErrorResponse {
+    pub error: str,
+}
+
+priv const ROUTE_INDEX: u32 = 1u32
+priv const ROUTE_STATS: u32 = 2u32
+priv const ROUTE_TELEMETRY: u32 = 3u32
+priv const ROUTE_SEARCH: u32 = 4u32
+priv const ROUTE_SLICE: u32 = 5u32
+priv const ROUTE_IMPACT: u32 = 6u32
+priv const ROUTE_REINDEX: u32 = 7u32
+
+priv fn parse_query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let q_str = try { std.bytes.to_str(req.query())? } catch { _ => "" }
+    if q_str.is_empty() {
+        return []
+    }
+    http.Form.parse(q_str)
+}
+
+priv fn query_str_param(pairs: [(str, str)], key: str) -> str {
+    http.Form.get_cloned(pairs, key) ?? ""
+}
+
+priv fn query_u64_param(pairs: [(str, str)], key: str, fallback: u64) -> u64 {
+    let raw = http.Form.get_cloned(pairs, key) ?? ""
+    if raw.is_empty() {
+        return fallback
+    }
+    let parsed = try { std.num.parse_u64(raw.trim())? } catch { _ => fallback }
+    if parsed == 0 { fallback } else { parsed }
+}
+
+priv fn build_ui_stats(repo_root: str, db_path: str) -> UiStatsResponse needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let counts = get_counts()?
+    let langs = get_lang_breakdown()?
+    let summary = get_telemetry_summary()?
+    let db_size: i64 = match (try std.sys.Fs.stat(db_path)) {
+        .Ok(st) => st.len.to_i64(),
+        .Err(_) => 0i64,
+    }
+    UiStatsResponse {
+        repo_path: repo_root.clone(),
+        db_path: db_path.clone(),
+        files: counts.files,
+        symbols: counts.symbols,
+        edges: counts.edges,
+        db_size_bytes: db_size,
+        languages: langs,
+        telemetry: summary,
+    }
+}
+
+priv fn json_err(status: u16, move msg: str) -> http.Response {
+    http.Response.json(status, UiErrorResponse { error: msg })
+}
+
+priv fn json_ok_with_cors<T: std.Json>(value: T) -> http.Response {
+    http.Response.json(200u16, value)
+        .with_header("Cache-Control", "no-store")
+}
+
+/// Embedded `http.App` layer serving the single-file dashboard and JSON API.
+pub layer BctxUiApp(repo_root: str, db_path: str): http.App needs { std.sys.Fs, std.sys.Clock, sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", ROUTE_INDEX)?
+        b.add(http.Method.Get, "/api/stats", ROUTE_STATS)?
+        b.add(http.Method.Get, "/api/telemetry", ROUTE_TELEMETRY)?
+        b.add(http.Method.Get, "/api/search", ROUTE_SEARCH)?
+        b.add(http.Method.Get, "/api/slice", ROUTE_SLICE)?
+        b.add(http.Method.Get, "/api/impact", ROUTE_IMPACT)?
+        b.add(http.Method.Post, "/api/reindex", ROUTE_REINDEX)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let pairs = parse_query_pairs(req)
+        match req.route_id() {
+            ROUTE_INDEX => {
+                http.Response.html(200u16, http.SafeHtml.raw_trusted(dashboard_html()))
+                    .with_header("Cache-Control", "no-store")
+            },
+            ROUTE_STATS => {
+                match (try build_ui_stats(repo_root, db_path)) {
+                    .Ok(stats) => json_ok_with_cors(stats),
+                    .Err(e) => json_err(500u16, "stats error: ${e}"),
+                }
+            },
+            ROUTE_TELEMETRY => {
+                let limit = query_u64_param(pairs, "limit", 50u64)
+                let lim_i64 = if limit > 500u64 { 500i64 } else { limit.to_i64() }
+                let rows_res = try list_recent_telemetry(lim_i64)
+                let sum_res = try get_telemetry_summary()
+                match (rows_res, sum_res) {
+                    (.Ok(rows), .Ok(summary)) => json_ok_with_cors(UiTelemetryResponse { rows, summary }),
+                    (.Err(e), _) => json_err(500u16, "telemetry error: ${e}"),
+                    (_, .Err(e)) => json_err(500u16, "telemetry summary error: ${e}"),
+                }
+            },
+            ROUTE_SEARCH => {
+                let q = query_str_param(pairs, "q")
+                let limit = query_u64_param(pairs, "limit", 25u64)
+                let capped = if limit > 100u64 { 100u64 } else { limit }
+                if q.trim().is_empty() {
+                    return json_ok_with_cors(SearchResult { query: "", total_hits: 0, hits: [], text: "" })
+                }
+                match (try fast_search(q, capped)) {
+                    .Ok(res) => json_ok_with_cors(res),
+                    .Err(e) => json_err(500u16, "search error: ${e}"),
+                }
+            },
+            ROUTE_SLICE => {
+                let target = query_str_param(pairs, "target")
+                if target.trim().is_empty() {
+                    return json_err(400u16, "Missing query parameter: target")
+                }
+                let max_tokens = query_u64_param(pairs, "max_tokens", 2000u64)
+                let capped = if max_tokens > 8000u64 { 8000u64 } else { max_tokens }
+                match (try context_slice(repo_root, target, capped)) {
+                    .Ok(r) => {
+                        let raw_est = (try estimate_slice_raw_tokens(r)).ok() ?? 0i64
+                        json_ok_with_cors(ContextSliceApiResult {
+                            query: r.query,
+                            found: r.found,
+                            symbol: r.symbol,
+                            file_path: r.file_path,
+                            start_line: r.start_line,
+                            end_line: r.end_line,
+                            callers: r.callers,
+                            callees: r.callees,
+                            referenced_types: r.referenced_types,
+                            max_tokens: r.max_tokens,
+                            approx_tokens: r.approx_tokens,
+                            raw_tokens_estimate: raw_est,
+                            truncated: r.truncated,
+                            text: r.text,
+                        })
+                    },
+                    .Err(e) => json_err(500u16, "slice error: ${e}"),
+                }
+            },
+            ROUTE_IMPACT => {
+                let target = query_str_param(pairs, "target")
+                if target.trim().is_empty() {
+                    return json_err(400u16, "Missing query parameter: target")
+                }
+                match (try impact_graph(target)) {
+                    .Ok(res) => json_ok_with_cors(res),
+                    .Err(e) => json_err(500u16, "impact error: ${e}"),
+                }
+            },
+            ROUTE_REINDEX => {
+                let t0 = std.sys.Clock.now()
+                try {
+                    let idx = index_repo(repo_root)?
+                    let elapsed_ms = elapsed_us(t0, std.sys.Clock.now()).to_f64() / 1000.0
+                    let stats = build_ui_stats(repo_root, db_path)?
+                    json_ok_with_cors(UiReindexResponse {
+                        ok: true,
+                        files_seen: idx.files_seen,
+                        files_indexed: idx.files_indexed,
+                        files_unchanged: idx.files_unchanged,
+                        files_removed: idx.files_removed,
+                        symbols_total: idx.symbols_total,
+                        edges_total: idx.edges_total,
+                        elapsed_ms,
+                        stats,
+                    })
+                } catch {
+                    std.sys.IoError { .. } => json_err(500u16, "reindex I/O error"),
+                    e => json_err(500u16, "reindex error: ${e}"),
+                }
+            },
+            _ => json_err(404u16, "Not found"),
+        }
+    }
+}
+
+/// Bind `127.0.0.1:<port>`, print the URL, and serve the interactive `bctx ui` dashboard.
+pub fn run_ui_server(
+    repo_root: str,
+    db_path: str,
+    port: u16,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, sql.Db } fails { std.sys.IoError, http.RouteConflict } {
+    let url = "http://127.0.0.1:${port}"
+    let _ = try std.sys.Stdio.write_out("bctx ui listening at ${url} (repo: ${repo_root})\n")
+    provide { BctxUiApp(repo_root, db_path) } {
+        http.serve_with(
+            port,
+            http.ServeOptions { addr: http.LOOPBACK },
+            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+        )?
+    }
+}
+
+/// Embedded single-file dark-mode dashboard (HTML + CSS + vanilla JS + inline SVG graph).
+/// No external CDNs, no build steps, no `${}` sequences inside the Blood triple-quoted string.
+pub fn dashboard_html() -> str {
+    """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bctx ui — Local Codebase Context Engine</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c222b;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --green-dim: rgba(63, 185, 80, 0.14);
+    --orange: #f0883e;
+    --orange-dim: rgba(240, 136, 62, 0.14);
+    --purple: #bc8cff;
+    --purple-dim: rgba(188, 140, 255, 0.14);
+    --red: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; line-height: 1.45; }
+  body { display: flex; flex-direction: column; min-height: 100vh; }
+
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 12px 20px; background: rgba(13, 17, 23, 0.94);
+    border-bottom: 1px solid var(--border); backdrop-filter: blur(8px); flex-wrap: wrap;
+  }
+  .brand-group { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo {
+    font-family: var(--mono); font-weight: 700; font-size: 15px;
+    color: var(--accent); letter-spacing: -0.02em;
+    padding: 4px 10px; border: 1px solid rgba(88,166,255,0.35);
+    border-radius: 6px; background: rgba(88,166,255,0.08);
+  }
+  .repo-path {
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+    max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .stat-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    background: var(--panel); border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .pill b { color: var(--text); font-weight: 600; }
+  .saved-banner {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 12px; border-radius: 8px;
+    background: var(--green-dim); border: 1px solid rgba(63,185,80,0.45);
+    color: var(--green); font-family: var(--mono); font-size: 12px; font-weight: 600;
+  }
+  .saved-banner .label { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+
+  .btn {
+    cursor: pointer; border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .btn:hover { border-color: var(--accent); background: #232a35; }
+  .btn:disabled { opacity: 0.55; cursor: wait; }
+  .btn-primary { border-color: rgba(88,166,255,0.5); background: rgba(88,166,255,0.14); color: var(--accent); }
+  .btn-sm { padding: 3px 8px; font-size: 11px; font-family: var(--mono); }
+
+  .main { display: grid; grid-template-columns: 360px 1fr; gap: 16px; padding: 16px 20px; flex: 1; }
+  @media (max-width: 1024px) { .main { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .panel-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--panel-2);
+  }
+  .panel-title { font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: var(--text); }
+  .panel-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  .search-wrap { padding: 12px; border-bottom: 1px solid var(--border); }
+  .search-input {
+    width: 100%; padding: 8px 11px; border-radius: 6px;
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    font-family: var(--mono); font-size: 12px; outline: none;
+  }
+  .search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(88,166,255,0.18); }
+
+  .results { overflow-y: auto; max-height: calc(100vh - 200px); }
+  .hit {
+    padding: 10px 12px; border-bottom: 1px solid rgba(48,54,61,0.6);
+    cursor: pointer; transition: background 0.12s;
+  }
+  .hit:hover, .hit.active { background: #1e2631; }
+  .hit-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .hit-name { font-family: var(--mono); font-weight: 600; font-size: 12px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hit-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hit-sig { font-family: var(--mono); font-size: 11px; color: #b6c2cf; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hit-actions { display: flex; gap: 6px; margin-top: 6px; }
+  .kind {
+    font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 4px;
+    border: 1px solid var(--border); color: var(--purple); background: var(--purple-dim); flex-shrink: 0;
+  }
+
+  .right-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .tabs { display: flex; gap: 4px; }
+  .tab {
+    cursor: pointer; padding: 4px 10px; border-radius: 6px; font-size: 12px; color: var(--muted);
+    border: 1px solid transparent; background: transparent;
+  }
+  .tab.active { color: var(--text); background: var(--bg); border-color: var(--border); }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 8px; border-radius: 999px; font-family: var(--mono); font-size: 11px;
+    border: 1px solid var(--border); color: var(--muted); background: var(--bg);
+  }
+  .badge-green { color: var(--green); border-color: rgba(63,185,80,0.45); background: var(--green-dim); }
+  .badge-orange { color: var(--orange); border-color: rgba(240,136,62,0.45); background: var(--orange-dim); }
+
+  .code-box {
+    margin: 0; padding: 14px; background: var(--bg); font-family: var(--mono); font-size: 12px;
+    line-height: 1.5; overflow: auto; max-height: 440px; white-space: pre; color: #d0d7de;
+  }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--border); background: #12171e; }
+  .chip {
+    font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 4px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text); cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); }
+  .chip-label { font-size: 11px; color: var(--muted); margin-right: 4px; align-self: center; }
+
+  .graph-stage { position: relative; background: var(--bg); min-height: 360px; overflow: hidden; }
+  .graph-svg { width: 100%; height: 390px; display: block; cursor: grab; }
+  .graph-svg:active { cursor: grabbing; }
+  .graph-legend {
+    position: absolute; bottom: 10px; left: 12px; display: flex; gap: 10px; flex-wrap: wrap;
+    background: rgba(22,27,34,0.9); border: 1px solid var(--border); border-radius: 6px;
+    padding: 4px 10px; font-family: var(--mono); font-size: 10px; color: var(--muted);
+  }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .graph-controls { position: absolute; top: 10px; right: 12px; display: flex; gap: 6px; }
+
+  .table-wrap { overflow: auto; max-height: 270px; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+  th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid rgba(48,54,61,0.55); white-space: nowrap; }
+  th { position: sticky; top: 0; background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; }
+  td.target-cell { max-width: 280px; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  td.saved-cell { color: var(--green); font-weight: 600; }
+  .empty { padding: 24px 16px; text-align: center; color: var(--muted); font-size: 12px; }
+  .lang-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .lang-tag { font-family: var(--mono); font-size: 10.5px; padding: 2px 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); }
+  .status-msg { font-family: var(--mono); font-size: 11px; color: var(--green); }
+  .hidden { display: none !important; }
+  .node-g { cursor: pointer; }
+  .node-g:hover rect { stroke-width: 2.2; }
+  .edge-line { transition: opacity 0.15s, stroke-width 0.15s; }
+  .dim { opacity: 0.18; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand-group">
+    <span class="logo">bctx</span>
+    <span id="repoPath" class="repo-path" title="Repository path">loading...</span>
+    <div class="stat-pills">
+      <span class="pill">files <b id="statFiles">-</b></span>
+      <span class="pill">symbols <b id="statSymbols">-</b></span>
+      <span class="pill">edges <b id="statEdges">-</b></span>
+      <span class="pill">db <b id="statDbSize">-</b></span>
+    </div>
+  </div>
+  <div class="brand-group">
+    <div class="saved-banner" title="Cumulative tokens saved vs full file reads">
+      <span class="label">Tokens Saved</span>
+      <span id="statSaved">0</span>
+    </div>
+    <span id="reindexStatus" class="status-msg"></span>
+    <button id="reindexBtn" class="btn btn-primary">Re-index</button>
+  </div>
+</header>
+
+<main class="main">
+  <section class="panel">
+    <div class="panel-hdr">
+      <span class="panel-title">Search Symbols</span>
+      <span id="searchCount" class="panel-sub">type to search</span>
+    </div>
+    <div class="search-wrap">
+      <input id="searchInput" class="search-input" type="text" placeholder="Search symbols, files, signatures..." autocomplete="off">
+    </div>
+    <div id="langBar" class="chip-row lang-bar" style="border-top:none;border-bottom:1px solid var(--border);"></div>
+    <div id="resultsList" class="results">
+      <div class="empty">Search for any symbol or click a target from the live MCP feed.</div>
+    </div>
+  </section>
+
+  <section class="right-col">
+    <div class="panel">
+      <div class="panel-hdr">
+        <div class="tabs">
+          <button id="tabSlice" class="tab active">Slice Inspector</button>
+          <button id="tabImpact" class="tab">Impact Graph</button>
+        </div>
+        <div id="inspectorBadges" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"></div>
+      </div>
+
+      <div id="sliceView">
+        <div id="sliceEmpty" class="empty">Select a symbol on the left to inspect its token-budgeted context slice.</div>
+        <pre id="sliceCode" class="code-box hidden"></pre>
+        <div id="sliceMeta" class="chip-row hidden"></div>
+      </div>
+
+      <div id="impactView" class="hidden">
+        <div class="graph-stage">
+          <div class="graph-controls">
+            <button id="zoomOutBtn" class="btn btn-sm" title="Zoom out">-</button>
+            <button id="zoomResetBtn" class="btn btn-sm" title="Reset view">Reset</button>
+            <button id="zoomInBtn" class="btn btn-sm" title="Zoom in">+</button>
+          </div>
+          <svg id="impactSvg" class="graph-svg" viewBox="0 0 900 390" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f5b6b"></path>
+              </marker>
+              <marker id="arrow-hi" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"></path>
+              </marker>
+            </defs>
+            <g id="graphViewport"></g>
+          </svg>
+          <div class="graph-legend">
+            <span><i class="dot" style="background:#58a6ff"></i>target</span>
+            <span><i class="dot" style="background:#bc8cff"></i>callee / type</span>
+            <span><i class="dot" style="background:#3fb950"></i>caller symbol / file</span>
+            <span><i class="dot" style="background:#f0883e"></i>test file</span>
+            <span>click node to pivot · drag to pan</span>
+          </div>
+        </div>
+        <div id="impactSummary" class="chip-row hidden"></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-hdr">
+        <span class="panel-title">Live MCP &amp; CLI Feed</span>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <span id="avgLatency" class="panel-sub">avg - µs</span>
+          <button id="pollToggleBtn" class="btn btn-sm">Pause</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Tool</th>
+              <th>Target</th>
+              <th>Latency</th>
+              <th>Served</th>
+              <th>Raw Est.</th>
+              <th>Saved</th>
+            </tr>
+          </thead>
+          <tbody id="telemetryBody">
+            <tr><td colspan="7" class="empty">No telemetry yet. Run bctx mcp or CLI commands to populate live feed.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function() {
+  var state = {
+    polling: true,
+    activeTab: "slice",
+    selectedSymbol: "",
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    dragging: false,
+    dragStartX: 0,
+    dragStartY: 0,
+    searchTimer: null
+  };
+
+  function el(id) { return document.getElementById(id); }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtNum(n) {
+    n = Number(n || 0);
+    return n.toLocaleString();
+  }
+
+  function fmtBytes(b) {
+    b = Number(b || 0);
+    if (b < 1024) return b + " B";
+    if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+    return (b / 1048576).toFixed(2) + " MB";
+  }
+
+  function fmtTime(ms) {
+    if (!ms) return "-";
+    var d = new Date(Number(ms));
+    return d.toTimeString().slice(0, 8);
+  }
+
+  function setTab(tab) {
+    state.activeTab = tab;
+    el("tabSlice").className = "tab" + (tab === "slice" ? " active" : "");
+    el("tabImpact").className = "tab" + (tab === "impact" ? " active" : "");
+    el("sliceView").className = tab === "slice" ? "" : "hidden";
+    el("impactView").className = tab === "impact" ? "" : "hidden";
+  }
+
+  function renderStats(data) {
+    el("repoPath").textContent = data.repo_path || ".";
+    el("repoPath").title = data.repo_path || "";
+    el("statFiles").textContent = fmtNum(data.files);
+    el("statSymbols").textContent = fmtNum(data.symbols);
+    el("statEdges").textContent = fmtNum(data.edges);
+    el("statDbSize").textContent = fmtBytes(data.db_size_bytes);
+    if (data.telemetry) {
+      el("statSaved").textContent = fmtNum(data.telemetry.total_tokens_saved);
+      el("avgLatency").textContent = "avg " + fmtNum(data.telemetry.avg_latency_us) + " µs · " + fmtNum(data.telemetry.total_calls) + " calls";
+    }
+    var langs = data.languages || [];
+    var html = "";
+    for (var i = 0; i < langs.length; i++) {
+      html += '<span class="lang-tag">' + esc(langs[i].lang) + ": " + fmtNum(langs[i].file_count) + "</span>";
+    }
+    el("langBar").innerHTML = html || '<span class="lang-tag">no indexed files</span>';
+  }
+
+  function loadStats() {
+    fetch("/api/stats").then(function(r) { return r.json(); }).then(renderStats).catch(function() {});
+  }
+
+  function loadTelemetry() {
+    if (!state.polling) return;
+    fetch("/api/telemetry?limit=50").then(function(r) { return r.json(); }).then(function(data) {
+      if (data.summary) {
+        el("statSaved").textContent = fmtNum(data.summary.total_tokens_saved);
+        el("avgLatency").textContent = "avg " + fmtNum(data.summary.avg_latency_us) + " µs · " + fmtNum(data.summary.total_calls) + " calls";
+      }
+      var rows = data.rows || [];
+      if (!rows.length) {
+        el("telemetryBody").innerHTML = '<tr><td colspan="7" class="empty">No telemetry yet. Run bctx mcp or CLI commands to populate live feed.</td></tr>';
+        return;
+      }
+      var html = "";
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        var saved = Math.max(0, Number(r.raw_tokens_estimate || 0) - Number(r.tokens_served || 0));
+        var t = esc(r.target || "");
+        html += '<tr>' +
+          '<td>' + esc(fmtTime(r.ts_ms)) + '</td>' +
+          '<td><span class="kind">' + esc(r.tool) + '</span></td>' +
+          '<td class="target-cell" title="' + t + '">' + t + '</td>' +
+          '<td>' + fmtNum(r.latency_us) + ' µs</td>' +
+          '<td>' + fmtNum(r.tokens_served) + '</td>' +
+          '<td>' + fmtNum(r.raw_tokens_estimate) + '</td>' +
+          '<td class="saved-cell">+' + fmtNum(saved) + '</td>' +
+          '</tr>';
+      }
+      el("telemetryBody").innerHTML = html;
+    }).catch(function() {});
+  }
+
+  function runSearch(q) {
+    q = (q || "").trim();
+    if (!q) {
+      el("searchCount").textContent = "type to search";
+      el("resultsList").innerHTML = '<div class="empty">Search for any symbol or click a target from the live MCP feed.</div>';
+      return;
+    }
+    el("searchCount").textContent = "searching...";
+    fetch("/api/search?q=" + encodeURIComponent(q) + "&limit=25")
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        var hits = data.hits || [];
+        el("searchCount").textContent = fmtNum(data.total_hits || hits.length) + " hits";
+        if (!hits.length) {
+          el("resultsList").innerHTML = '<div class="empty">No matches for "' + esc(q) + '".</div>';
+          return;
+        }
+        var html = "";
+        for (var i = 0; i < hits.length; i++) {
+          var h = hits[i];
+          var cls = "hit" + (state.selectedSymbol === h.name ? " active" : "");
+          html += '<div class="' + cls + '" data-name="' + esc(h.name) + '">' +
+            '<div class="hit-top">' +
+              '<span class="hit-name">' + esc(h.name) + '</span>' +
+              '<span class="kind">' + esc(h.kind) + '</span>' +
+            '</div>' +
+            '<div class="hit-meta">' + esc(h.file_path) + ':' + h.start_line + ' · refs=' + h.ref_count + '</div>' +
+            '<div class="hit-sig">' + esc(h.signature) + '</div>' +
+            '<div class="hit-actions">' +
+              '<button class="btn btn-sm js-slice" data-name="' + esc(h.name) + '">Slice</button>' +
+              '<button class="btn btn-sm js-impact" data-name="' + esc(h.name) + '">Impact</button>' +
+            '</div>' +
+          '</div>';
+        }
+        el("resultsList").innerHTML = html;
+        var items = el("resultsList").querySelectorAll(".hit");
+        for (var j = 0; j < items.length; j++) {
+          items[j].addEventListener("click", function(ev) {
+            if (ev.target.classList.contains("js-impact")) {
+              ev.stopPropagation();
+              loadImpact(ev.target.getAttribute("data-name"));
+              return;
+            }
+            if (ev.target.classList.contains("js-slice")) {
+              ev.stopPropagation();
+              loadSlice(ev.target.getAttribute("data-name"));
+              return;
+            }
+            loadSlice(this.getAttribute("data-name"));
+          });
+        }
+      }).catch(function() {
+        el("searchCount").textContent = "error";
+      });
+  }
+
+  function loadSlice(target) {
+    if (!target) return;
+    state.selectedSymbol = target;
+    setTab("slice");
+    el("sliceEmpty").className = "hidden";
+    el("sliceCode").className = "code-box";
+    el("sliceCode").textContent = "Loading slice for " + target + "...";
+    el("inspectorBadges").innerHTML = "";
+    fetch("/api/slice?target=" + encodeURIComponent(target) + "&max_tokens=2000")
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        el("sliceCode").textContent = data.text || "No slice text.";
+        var served = Number(data.approx_tokens || 0);
+        var raw = Number(data.raw_tokens_estimate || 0);
+        var pct = raw > 0 ? Math.max(0, Math.round((1 - served / raw) * 100)) : 0;
+        el("inspectorBadges").innerHTML =
+          '<span class="badge">served ' + fmtNum(served) + ' tok</span>' +
+          '<span class="badge">raw est. ' + fmtNum(raw) + ' tok</span>' +
+          '<span class="badge badge-green">' + pct + '% saved</span>' +
+          '<button class="btn btn-sm" id="sliceToImpactBtn">Impact Graph</button>';
+        var btn = el("sliceToImpactBtn");
+        if (btn) btn.addEventListener("click", function() { loadImpact(data.symbol || target); });
+
+        var metaHtml = "";
+        if (data.callers && data.callers.length) {
+          metaHtml += '<span class="chip-label">Callers:</span>';
+          for (var i = 0; i < data.callers.length; i++) {
+            var cname = data.callers[i].split(" ")[0];
+            metaHtml += '<span class="chip" data-pivot="' + esc(cname) + '">' + esc(data.callers[i]) + '</span>';
+          }
+        }
+        if (data.callees && data.callees.length) {
+          metaHtml += '<span class="chip-label" style="margin-left:8px;">Callees:</span>';
+          for (var j = 0; j < data.callees.length; j++) {
+            metaHtml += '<span class="chip" data-pivot="' + esc(data.callees[j]) + '">' + esc(data.callees[j]) + '</span>';
+          }
+        }
+        if (metaHtml) {
+          el("sliceMeta").innerHTML = metaHtml;
+          el("sliceMeta").className = "chip-row";
+          var chips = el("sliceMeta").querySelectorAll(".chip");
+          for (var k = 0; k < chips.length; k++) {
+            chips[k].addEventListener("click", function() { loadSlice(this.getAttribute("data-pivot")); });
+          }
+        } else {
+          el("sliceMeta").className = "chip-row hidden";
+        }
+      }).catch(function() {
+        el("sliceCode").textContent = "Failed to load slice.";
+      });
+  }
+
+  function applyTransform() {
+    el("graphViewport").setAttribute("transform", "translate(" + state.panX + "," + state.panY + ") scale(" + state.zoom + ")");
+  }
+
+  function nodeColor(kind) {
+    if (kind === "target") return { fill: "rgba(88,166,255,0.18)", stroke: "#58a6ff", text: "#e6edf3" };
+    if (kind === "callee") return { fill: "rgba(188,140,255,0.15)", stroke: "#bc8cff", text: "#e6edf3" };
+    if (kind === "test") return { fill: "rgba(240,136,62,0.16)", stroke: "#f0883e", text: "#ffd7b5" };
+    return { fill: "rgba(63,185,80,0.14)", stroke: "#3fb950", text: "#d2fedb" };
+  }
+
+  function renderGraph(data) {
+    var nodes = data.nodes || [];
+    var edges = data.edges || [];
+    var vp = el("graphViewport");
+    if (!nodes.length) {
+      vp.innerHTML = '<text x="450" y="195" text-anchor="middle" fill="#8b949e" font-size="13">No impact graph nodes found.</text>';
+      return;
+    }
+    var cols = {};
+    var hopKeys = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var h = String(nodes[i].hop);
+      if (!cols[h]) { cols[h] = []; hopKeys.push(Number(h)); }
+      cols[h].push(nodes[i]);
+    }
+    hopKeys.sort(function(a, b) { return a - b; });
+    var colGap = Math.max(180, Math.min(260, 820 / Math.max(1, hopKeys.length)));
+    var startX = 90;
+    var pos = {};
+    for (var c = 0; c < hopKeys.length; c++) {
+      var key = String(hopKeys[c]);
+      var list = cols[key];
+      var x = startX + c * colGap;
+      var rowGap = Math.min(54, 320 / Math.max(1, list.length));
+      var totalH = (list.length - 1) * rowGap;
+      var y0 = 195 - totalH / 2;
+      for (var r = 0; r < list.length; r++) {
+        pos[list[r].id] = { x: x, y: y0 + r * rowGap, node: list[r] };
+      }
+    }
+
+    var edgeHtml = "";
+    for (var e = 0; e < edges.length; e++) {
+      var a = pos[edges[e].from];
+      var b = pos[edges[e].to];
+      if (!a || !b) continue;
+      var x1 = a.x, y1 = a.y, x2 = b.x, y2 = b.y;
+      var mx = (x1 + x2) / 2;
+      edgeHtml += '<path class="edge-line" data-from="' + esc(edges[e].from) + '" data-to="' + esc(edges[e].to) + '"' +
+        ' d="M ' + x1 + ' ' + y1 + ' C ' + mx + ' ' + y1 + ', ' + mx + ' ' + y2 + ', ' + x2 + ' ' + y2 + '"' +
+        ' fill="none" stroke="#4f5b6b" stroke-width="1.4" marker-end="url(#arrow)"></path>';
+    }
+
+    var nodeHtml = "";
+    for (var n = 0; n < nodes.length; n++) {
+      var nd = nodes[n];
+      var p = pos[nd.id];
+      var col = nodeColor(nd.kind);
+      var lbl = nd.label.length > 20 ? nd.label.slice(0, 18) + "…" : nd.label;
+      var w = Math.max(92, Math.min(164, lbl.length * 7.2 + 22));
+      nodeHtml += '<g class="node-g" data-id="' + esc(nd.id) + '" data-label="' + esc(nd.label) + '" transform="translate(' + p.x + ',' + p.y + ')">' +
+        '<title>' + esc(nd.label + (nd.file_path ? " (" + nd.file_path + ")" : "")) + '</title>' +
+        '<rect x="' + (-w / 2) + '" y="-14" width="' + w + '" height="28" rx="6" fill="' + col.fill + '" stroke="' + col.stroke + '" stroke-width="1.3"></rect>' +
+        '<text y="4" text-anchor="middle" fill="' + col.text + '" font-family="ui-monospace,Menlo,monospace" font-size="11">' + esc(lbl) + '</text>' +
+      '</g>';
+    }
+
+    vp.innerHTML = edgeHtml + nodeHtml;
+    state.zoom = 1; state.panX = 0; state.panY = 0;
+    applyTransform();
+
+    var gs = vp.querySelectorAll(".node-g");
+    for (var g = 0; g < gs.length; g++) {
+      gs[g].addEventListener("click", function() {
+        var lbl = this.getAttribute("data-label");
+        if (lbl) loadImpact(lbl);
+      });
+      gs[g].addEventListener("mouseenter", function() {
+        var id = this.getAttribute("data-id");
+        var lines = vp.querySelectorAll(".edge-line");
+        for (var i = 0; i < lines.length; i++) {
+          var hit = lines[i].getAttribute("data-from") === id || lines[i].getAttribute("data-to") === id;
+          lines[i].setAttribute("stroke", hit ? "#58a6ff" : "#4f5b6b");
+          lines[i].setAttribute("marker-end", hit ? "url(#arrow-hi)" : "url(#arrow)");
+          lines[i].setAttribute("class", hit ? "edge-line" : "edge-line dim");
+        }
+      });
+      gs[g].addEventListener("mouseleave", function() {
+        var lines = vp.querySelectorAll(".edge-line");
+        for (var i = 0; i < lines.length; i++) {
+          lines[i].setAttribute("stroke", "#4f5b6b");
+          lines[i].setAttribute("marker-end", "url(#arrow)");
+          lines[i].setAttribute("class", "edge-line");
+        }
+      });
+    }
+  }
+
+  function loadImpact(target) {
+    if (!target) return;
+    state.selectedSymbol = target;
+    setTab("impact");
+    el("inspectorBadges").innerHTML = '<span class="badge">loading graph...</span>';
+    fetch("/api/impact?target=" + encodeURIComponent(target))
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        renderGraph(data);
+        var saved = Math.max(0, Number(data.raw_tokens_estimate || 0) - Number(data.tokens_served || 0));
+        el("inspectorBadges").innerHTML =
+          '<span class="badge">' + (data.nodes ? data.nodes.length : 0) + ' nodes</span>' +
+          '<span class="badge">' + (data.edges ? data.edges.length : 0) + ' edges</span>' +
+          '<span class="badge badge-orange">' + (data.test_files ? data.test_files.length : 0) + ' tests</span>' +
+          '<span class="badge badge-green">+' + fmtNum(saved) + ' saved</span>' +
+          '<button class="btn btn-sm" id="impactToSliceBtn">View Slice</button>';
+        var btn = el("impactToSliceBtn");
+        if (btn) btn.addEventListener("click", function() { loadSlice(target); });
+
+        var chips = "";
+        var tfiles = data.test_files || [];
+        if (tfiles.length) {
+          chips += '<span class="chip-label">Tests:</span>';
+          for (var i = 0; i < tfiles.length; i++) {
+            chips += '<span class="chip" data-pivot="' + esc(tfiles[i]) + '">' + esc(tfiles[i]) + '</span>';
+          }
+        }
+        var dfiles = data.downstream_files || [];
+        if (dfiles.length) {
+          chips += '<span class="chip-label" style="margin-left:8px;">Downstream:</span>';
+          for (var j = 0; j < Math.min(12, dfiles.length); j++) {
+            chips += '<span class="chip" data-pivot="' + esc(dfiles[j]) + '">' + esc(dfiles[j]) + '</span>';
+          }
+        }
+        if (chips) {
+          el("impactSummary").innerHTML = chips;
+          el("impactSummary").className = "chip-row";
+          var cs = el("impactSummary").querySelectorAll(".chip");
+          for (var k = 0; k < cs.length; k++) {
+            cs[k].addEventListener("click", function() { loadImpact(this.getAttribute("data-pivot")); });
+          }
+        } else {
+          el("impactSummary").className = "chip-row hidden";
+        }
+      }).catch(function() {
+        el("inspectorBadges").innerHTML = '<span class="badge">graph error</span>';
+      });
+  }
+
+  el("tabSlice").addEventListener("click", function() { setTab("slice"); });
+  el("tabImpact").addEventListener("click", function() { setTab("impact"); });
+
+  el("searchInput").addEventListener("input", function() {
+    var val = this.value;
+    if (state.searchTimer) clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(function() { runSearch(val); }, 120);
+  });
+
+  el("reindexBtn").addEventListener("click", function() {
+    var btn = this;
+    btn.disabled = true;
+    el("reindexStatus").textContent = "indexing...";
+    fetch("/api/reindex", { method: "POST" })
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        if (data.stats) renderStats(data.stats);
+        el("reindexStatus").textContent = "done in " + Number(data.elapsed_ms || 0).toFixed(1) + " ms (" + data.files_indexed + " updated)";
+      })
+      .catch(function() {
+        el("reindexStatus").textContent = "reindex failed";
+      })
+      .finally(function() { btn.disabled = false; });
+  });
+
+  el("pollToggleBtn").addEventListener("click", function() {
+    state.polling = !state.polling;
+    this.textContent = state.polling ? "Pause" : "Resume";
+    if (state.polling) loadTelemetry();
+  });
+
+  el("zoomInBtn").addEventListener("click", function() { state.zoom = Math.min(3, state.zoom * 1.2); applyTransform(); });
+  el("zoomOutBtn").addEventListener("click", function() { state.zoom = Math.max(0.35, state.zoom / 1.2); applyTransform(); });
+  el("zoomResetBtn").addEventListener("click", function() { state.zoom = 1; state.panX = 0; state.panY = 0; applyTransform(); });
+
+  var svg = el("impactSvg");
+  svg.addEventListener("mousedown", function(e) {
+    if (e.target.closest(".node-g")) return;
+    state.dragging = true;
+    state.dragStartX = e.clientX - state.panX;
+    state.dragStartY = e.clientY - state.panY;
+  });
+  window.addEventListener("mousemove", function(e) {
+    if (!state.dragging) return;
+    state.panX = e.clientX - state.dragStartX;
+    state.panY = e.clientY - state.dragStartY;
+    applyTransform();
+  });
+  window.addEventListener("mouseup", function() { state.dragging = false; });
+
+  loadStats();
+  loadTelemetry();
+  setInterval(loadTelemetry, 2000);
+})();
+</script>
+</body>
+</html>
+"""
+}

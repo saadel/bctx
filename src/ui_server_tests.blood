@@ -1,0 +1,92 @@
+namespace bctx
+
+priv fn res_body_str(res: http.TestRes) -> str {
+    try { std.bytes.to_str(res.body.view_of())? } catch { _ => "" }
+}
+
+test "ui_server serves dashboard and all JSON API routes with live telemetry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.create_dir("/repo")?
+        std.sys.Fs.create_dir("/repo/src")?
+        std.sys.write_text(
+            "/repo/src/math.ts",
+            "export function addNumbers(a: number, b: number): number { return a + b; }\n",
+        )?
+        std.sys.write_text(
+            "/repo/src/app.ts",
+            "import { addNumbers } from \"./math\";\nexport function runApp(): number { return addNumbers(1, 2); }\n",
+        )?
+        std.sys.write_text(
+            "/repo/src/app.test.ts",
+            "import { runApp } from \"./app\";\nexport function testRun(): number { return runApp(); }\n",
+        )?
+        let _ = index_repo("/repo")?
+
+        // Trigger one MCP tool call so telemetry table has data.
+        let _ = handle_mcp_line(
+            "/repo",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"context_slice\",\"arguments\":{\"symbol_or_query\":\"addNumbers\",\"max_tokens\":400}}}",
+        )
+
+        provide { BctxUiApp("/repo", "/repo/.bctx/index.db") } {
+            // GET /
+            let home = http.call_req(http.TestReq.get("/"))
+            assert home.status == 200u16
+            let home_body = res_body_str(home)
+            assert home_body.contains("bctx ui")
+            assert home_body.contains("/api/stats")
+            assert home_body.contains("/api/impact")
+
+            // GET /api/stats
+            let stats = http.call_req(http.TestReq.get("/api/stats"))
+            assert stats.status == 200u16
+            let stats_body = res_body_str(stats)
+            assert stats_body.contains("\"files\":3")
+            assert stats_body.contains("\"total_calls\":1")
+            assert stats_body.contains("\"ts\"")
+
+            // GET /api/telemetry?limit=10
+            let tel = http.call_req(http.TestReq.get("/api/telemetry?limit=10"))
+            assert tel.status == 200u16
+            let tel_body = res_body_str(tel)
+            assert tel_body.contains("\"context_slice\"")
+            assert tel_body.contains("\"addNumbers\"")
+
+            // GET /api/search?q=addNumbers&limit=5
+            let search = http.call_req(http.TestReq.get("/api/search?q=addNumbers&limit=5"))
+            assert search.status == 200u16
+            let search_body = res_body_str(search)
+            assert search_body.contains("\"src/math.ts\"")
+            assert search_body.contains("\"addNumbers\"")
+
+            // GET /api/slice?target=addNumbers&max_tokens=400
+            let slice = http.call_req(http.TestReq.get("/api/slice?target=addNumbers&max_tokens=400"))
+            assert slice.status == 200u16
+            let slice_body = res_body_str(slice)
+            assert slice_body.contains("\"found\":true")
+            assert slice_body.contains("\"raw_tokens_estimate\"")
+            assert slice_body.contains("runApp")
+
+            // GET /api/slice missing target -> 400
+            let bad_slice = http.call_req(http.TestReq.get("/api/slice"))
+            assert bad_slice.status == 400u16
+
+            // GET /api/impact?target=addNumbers
+            let impact = http.call_req(http.TestReq.get("/api/impact?target=addNumbers"))
+            assert impact.status == 200u16
+            let impact_body = res_body_str(impact)
+            assert impact_body.contains("\"nodes\"")
+            assert impact_body.contains("\"edges\"")
+            assert impact_body.contains("src/app.ts")
+            assert impact_body.contains("src/app.test.ts")
+
+            // POST /api/reindex
+            let reindex = http.call_req(http.TestReq.post("/api/reindex"))
+            assert reindex.status == 200u16
+            let reindex_body = res_body_str(reindex)
+            assert reindex_body.contains("\"ok\":true")
+            assert reindex_body.contains("\"files_seen\":3")
+            assert reindex_body.contains("\"elapsed_ms\"")
+        }
+    }
+}
