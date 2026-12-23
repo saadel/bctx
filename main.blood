@@ -1,0 +1,235 @@
+/// `bctx` — pure-Blood, sub-millisecond local codebase context engine.
+namespace bctx
+
+@cli.Command(name: "bctx", about: "Local codebase context engine for AI coding agents", version: "0.1.0")
+@derive(cli.Command)
+pub enum BctxCli {
+    Index {
+        @cli.Command(positional: true, help: "Repository path to index")
+        path: str = ".",
+        @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
+        db: str = "",
+    },
+    Map {
+        @cli.Command(short: "m", help: "Maximum token budget (~4 chars/token)")
+        max_tokens: u64 = 1500,
+        @cli.Command(short: "p", help: "Repository path")
+        path: str = ".",
+        @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
+        db: str = "",
+    },
+    Slice {
+        @cli.Command(positional: true, help: "Target symbol name or search query")
+        target: str,
+        @cli.Command(short: "m", help: "Maximum token budget (~4 chars/token)")
+        max_tokens: u64 = 1200,
+        @cli.Command(short: "p", help: "Repository path")
+        path: str = ".",
+        @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
+        db: str = "",
+    },
+    Impact {
+        @cli.Command(positional: true, help: "File path or symbol name")
+        target: str,
+        @cli.Command(short: "p", help: "Repository path")
+        path: str = ".",
+        @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
+        db: str = "",
+    },
+    Search {
+        @cli.Command(positional: true, help: "Search query")
+        query: str,
+        @cli.Command(short: "l", help: "Maximum number of results")
+        limit: u64 = 15,
+        @cli.Command(short: "p", help: "Repository path")
+        path: str = ".",
+        @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
+        db: str = "",
+    },
+    Mcp {
+        @cli.Command(short: "p", help: "Repository path")
+        path: str = ".",
+        @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
+        db: str = "",
+    },
+}
+
+priv fn ensure_db_dir(repo_root: str, db_override: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !db_override.is_empty() {
+        if (try std.path.parent(db_override)) is .Ok(parent) {
+            if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+                std.sys.Fs.create_dir(parent)?
+            }
+        }
+        return db_override.clone()
+    }
+    let dir = join_path(repo_root, ".bctx")
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.create_dir(dir)?
+    }
+    join_path(dir, "index.db")
+}
+
+priv fn format_ms(elapsed_ns: i64) -> str {
+    let us = if elapsed_ns < 0 { 0i64 } else { elapsed_ns / 1000 }
+    let ms_whole = us / 1000
+    let ms_frac = (us % 1000) / 10
+    if ms_frac < 10 {
+        "${ms_whole}.0${ms_frac}ms"
+    } else {
+        "${ms_whole}.${ms_frac}ms"
+    }
+}
+
+priv fn ensure_indexed_if_empty(repo_root: str) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+    init_schema()?
+    if get_counts()?.files == 0 {
+        let _ = index_repo(repo_root)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let argv = std.os.args()
+    let spec = cli.root("bctx", "Local codebase context engine for AI coding agents")
+    BctxCli.spec(mut spec, cli.ROOT_CMD)
+
+    let cmd = try {
+        let m = cli.matches(move spec, argv)?
+        BctxCli.decode(m, cli.ROOT_CMD)?
+    } catch {
+        err => return cli.report(move err),
+    }
+
+    match cmd {
+        .Index { path, db } => {
+            let t0 = std.sys.Clock.now()
+            try {
+                let db_path = ensure_db_dir(path, db)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    let stats = index_repo(path)?
+                    let elapsed = std.sys.Clock.now() - t0
+                    let msg = "Indexed ${stats.files_seen} files (${stats.files_indexed} updated, ${stats.files_unchanged} unchanged, ${stats.files_removed} removed) | ${stats.symbols_total} symbols | ${stats.edges_total} edges | ${format_ms(elapsed.to_i64())}\n"
+                    let _ = try std.sys.Stdio.write_out(msg)
+                    0u8
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx index failed: I/O error")
+                    1u8
+                }
+                db_err => {
+                    std.sys.Stdio.eprintln("bctx index failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+        .Map { max_tokens, path, db } => {
+            try {
+                let db_path = ensure_db_dir(path, db)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ensure_indexed_if_empty(path)?
+                    let r = repo_map(max_tokens)?
+                    let _ = try std.sys.Stdio.write_out("${r.text}")
+                    if !r.text.ends_with("\n") {
+                        let _ = try std.sys.Stdio.write_out("\n")
+                    }
+                    0u8
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx map failed: I/O error")
+                    1u8
+                }
+                db_err => {
+                    std.sys.Stdio.eprintln("bctx map failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+        .Slice { target, max_tokens, path, db } => {
+            try {
+                let db_path = ensure_db_dir(path, db)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ensure_indexed_if_empty(path)?
+                    let r = context_slice(path, target, max_tokens)?
+                    let _ = try std.sys.Stdio.write_out("${r.text}")
+                    if !r.text.ends_with("\n") {
+                        let _ = try std.sys.Stdio.write_out("\n")
+                    }
+                    if r.found { 0u8 } else { 1u8 }
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx slice failed: I/O error")
+                    1u8
+                }
+                db_err => {
+                    std.sys.Stdio.eprintln("bctx slice failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+        .Impact { target, path, db } => {
+            try {
+                let db_path = ensure_db_dir(path, db)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ensure_indexed_if_empty(path)?
+                    let r = impact_radius(target)?
+                    let _ = try std.sys.Stdio.write_out("${r.text}")
+                    0u8
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx impact failed: I/O error")
+                    1u8
+                }
+                db_err => {
+                    std.sys.Stdio.eprintln("bctx impact failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+        .Search { query, limit, path, db } => {
+            try {
+                let db_path = ensure_db_dir(path, db)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ensure_indexed_if_empty(path)?
+                    let r = fast_search(query, limit)?
+                    let _ = try std.sys.Stdio.write_out("${r.text}")
+                    if !r.text.ends_with("\n") {
+                        let _ = try std.sys.Stdio.write_out("\n")
+                    }
+                    0u8
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx search failed: I/O error")
+                    1u8
+                }
+                db_err => {
+                    std.sys.Stdio.eprintln("bctx search failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+        .Mcp { path, db } => {
+            try {
+                let db_path = ensure_db_dir(path, db)?
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    ensure_indexed_if_empty(path)?
+                    run_mcp_server(path)?
+                    0u8
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx mcp failed: I/O error")
+                    1u8
+                }
+                db_err => {
+                    std.sys.Stdio.eprintln("bctx mcp failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+    }
+}

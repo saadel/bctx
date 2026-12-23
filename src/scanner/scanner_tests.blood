@@ -1,0 +1,164 @@
+namespace bctx
+
+test "ts_js scanner extracts exports, classes, methods, imports, calls, and type refs" {
+    let src = """
+import { readFile } from "./fs";
+import type { Config } from "./types";
+
+/// Parse configuration from disk.
+export function loadConfig(path: string): Config {
+    const raw = readFile(path);
+    return parseJson(raw);
+}
+
+export interface ServerOpts {
+    port: number;
+}
+
+export class Server {
+    start(opts: ServerOpts): void {
+        loadConfig("app.json");
+    }
+}
+
+export const buildUrl = (host: string): string => formatHost(host);
+"""
+    let res = scan_file("ts", src)
+    let names: Vec<str> = []
+    for s in res.symbols {
+        names.push(s.name.clone())
+    }
+    assert names.contains("loadConfig")
+    assert names.contains("ServerOpts")
+    assert names.contains("Server")
+    assert names.contains("start")
+    assert names.contains("buildUrl")
+
+    let has_import = false
+    let has_call_read = false
+    let has_call_load = false
+    let has_type_cfg = false
+    for e in res.edges {
+        if e.edge_kind == "import" && e.dst_name == "./fs" { has_import = true }
+        if e.edge_kind == "call" && e.src_symbol == "loadConfig" && e.dst_name == "readFile" { has_call_read = true }
+        if e.edge_kind == "call" && e.src_symbol == "start" && e.dst_name == "loadConfig" { has_call_load = true }
+        if e.edge_kind == "type_ref" && e.src_symbol == "loadConfig" && e.dst_name == "Config" { has_type_cfg = true }
+    }
+    assert has_import
+    assert has_call_read
+    assert has_call_load
+    assert has_type_cfg
+}
+
+test "python scanner extracts classes, methods, defs, imports, docstrings, and calls" {
+    let src = """
+import os
+from typing import List
+from auth import verify_token
+
+class SessionService:
+    \"\"\"Manage user sessions.\"\"\"
+    def validate(self, token: str) -> User:
+        return verify_token(token)
+
+def _private_helper():
+    pass
+
+async def fetch_user(user_id: int) -> User:
+    return lookup(user_id)
+"""
+    let res = scan_file("py", src)
+    let names: Vec<str> = []
+    let found_priv = false
+    let found_doc = false
+    for s in res.symbols {
+        names.push(s.name.clone())
+        if s.name == "_private_helper" {
+            assert !s.exported
+            found_priv = true
+        }
+        if s.name == "SessionService" && s.doc.contains("Manage user sessions") {
+            found_doc = true
+        }
+    }
+    assert names.contains("SessionService")
+    assert names.contains("validate")
+    assert names.contains("fetch_user")
+    assert found_priv
+    assert found_doc
+
+    let has_imp = false
+    let has_call = false
+    let has_type = false
+    for e in res.edges {
+        if e.edge_kind == "import" && e.dst_name == "verify_token" { has_imp = true }
+        if e.edge_kind == "call" && e.src_symbol == "validate" && e.dst_name == "verify_token" { has_call = true }
+        if e.edge_kind == "type_ref" && e.src_symbol == "fetch_user" && e.dst_name == "User" { has_type = true }
+    }
+    assert has_imp
+    assert has_call
+    assert has_type
+}
+
+test "blood scanner extracts structs, enums, services, fns, and call edges" {
+    let src = """
+namespace demo
+
+/// Configuration for the engine.
+@derive(Eq, Show)
+pub struct EngineConfig {
+    pub limit: u64,
+}
+
+pub fn run_engine(cfg: EngineConfig) -> u64 {
+    compute_score(cfg.limit)
+}
+
+priv fn compute_score(n: u64) -> u64 {
+    n * 2
+}
+"""
+    let res = scan_file("blood", src)
+    let names: Vec<str> = []
+    let found_pub = false
+    let found_priv = false
+    for s in res.symbols {
+        names.push(s.name.clone())
+        if s.name == "run_engine" {
+            assert s.exported
+            found_pub = true
+        }
+        if s.name == "compute_score" {
+            assert !s.exported
+            found_priv = true
+        }
+    }
+    assert names.contains("EngineConfig")
+    assert found_pub
+    assert found_priv
+
+    let has_call = false
+    let has_type = false
+    for e in res.edges {
+        if e.edge_kind == "call" && e.src_symbol == "run_engine" && e.dst_name == "compute_score" { has_call = true }
+        if e.edge_kind == "type_ref" && e.src_symbol == "run_engine" && e.dst_name == "EngineConfig" { has_type = true }
+    }
+    assert has_call
+    assert has_type
+}
+
+test "scanners join multi-line function signatures" {
+    let src = """
+pub fn upsert_file(
+    path: str,
+    lang: str,
+    size: i64,
+) -> i64 needs { sql.Db } {
+    0
+}
+"""
+    let res = scan_file("blood", src)
+    assert res.symbols.len() == 1
+    assert res.symbols[0].signature.contains("path: str")
+    assert res.symbols[0].signature.contains("-> i64")
+}

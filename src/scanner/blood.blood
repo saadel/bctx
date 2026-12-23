@@ -1,0 +1,190 @@
+/// Hand-written structural scanner for Blood (`.blood`).
+namespace bctx
+
+priv struct BloodOpenSym {
+    priv sym_idx: u64,
+    priv name: str,
+    priv open_depth: i64,
+}
+
+/// Scan a Blood source file for `fn`, `struct`, `enum`, `trait`, `service`,
+/// `layer`, `type` declarations, doc comments, calls, and type references.
+pub fn scan_blood(source: str) -> ScanResult {
+    let symbols: Vec<NewSymbol> = []
+    let edges: Vec<NewEdge> = []
+    let seen_edges: Set<str> = Set.new()
+    let stack: Vec<BloodOpenSym> = []
+    let depth: i64 = 0
+    let pending_doc = ""
+    let line_no: i64 = 0
+
+    let lines = source.lines()
+    for li in 0..lines.len() {
+        let raw_line = lines[li]
+        line_no += 1
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            pending_doc = ""
+            continue
+        }
+        if trimmed.starts_with("///") {
+            let txt = trimmed[3..trimmed.len()].trim()
+            if !txt.is_empty() && pending_doc.is_empty() {
+                pending_doc = txt
+            }
+            continue
+        }
+        if trimmed.starts_with("//") {
+            continue
+        }
+        if trimmed.starts_with("@") && !trimmed.contains(" fn ") && !trimmed.contains(" struct ") && !trimmed.contains(" enum ") {
+            continue
+        }
+
+        let code = strip_line_comment(trimmed, "//").trim()
+        if code.is_empty() { continue }
+
+        let prev_depth = depth
+        let delta = brace_delta(code, "//")
+        let decl: Option<(str, str, bool, str)> = if prev_depth == 0 { parse_blood_decl(code) } else { .None }
+
+        match decl {
+            .Some((name, kind, exported, raw_sig)) => {
+                let sig = if raw_sig.contains("(") && !raw_sig.contains(")") {
+                    join_multiline_sig(lines, li, "//")
+                } else {
+                    raw_sig
+                }
+                let sym_idx = symbols.len()
+                symbols.push(NewSymbol {
+                    name: name.clone(),
+                    kind: kind.clone(),
+                    signature: sig.clone(),
+                    start_line: line_no,
+                    end_line: line_no,
+                    exported,
+                    doc: pending_doc.clone(),
+                })
+                extract_type_refs(sig, name, line_no, mut seen_edges, mut edges)
+                if delta > 0 {
+                    stack.push(BloodOpenSym { sym_idx, name, open_depth: prev_depth })
+                } else if code.contains("{") && !code.contains("}") {
+                    stack.push(BloodOpenSym { sym_idx, name, open_depth: prev_depth })
+                } else if kind == "fn" {
+                    // Single-line function body: extract calls after `{`.
+                    if find_substr_opt(code, "{") is .Some(bpos) {
+                        extract_calls(code[(bpos + 1)..code.len()].clone(), name, line_no, mut seen_edges, mut edges)
+                    }
+                }
+                pending_doc = ""
+            }
+            .None => {
+                let src_sym = if stack.is_empty() { "<module>" } else { stack[stack.len() - 1].name.clone() }
+                extract_calls(code, src_sym, line_no, mut seen_edges, mut edges)
+                pending_doc = ""
+            }
+        }
+
+        depth = prev_depth + delta
+        if depth < 0 { depth = 0 }
+
+        while !stack.is_empty() {
+            let last_idx = stack.len() - 1
+            if depth <= stack[last_idx].open_depth {
+                let sym_idx = stack[last_idx].sym_idx
+                symbols[sym_idx].end_line = line_no
+                stack.truncate(last_idx)
+            } else {
+                break
+            }
+        }
+    }
+
+    while !stack.is_empty() {
+        let last_idx = stack.len() - 1
+        let sym_idx = stack[last_idx].sym_idx
+        symbols[sym_idx].end_line = line_no
+        stack.truncate(last_idx)
+    }
+
+    ScanResult { symbols, edges }
+}
+
+priv fn read_blood_sym_name(s: str, pos: u64) -> str {
+    let i = skip_ws(s, pos)
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ident_char(b) || b == '.' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == start { "" } else { s[start..i].clone() }
+}
+
+priv fn parse_blood_decl(code: str) -> Option<(str, str, bool, str)> {
+    let rest = code.clone()
+    // Skip inline leading attribute like `@derive(...) pub struct Foo`.
+    while rest.starts_with("@") {
+        let depth_p: i64 = 0
+        let i: u64 = 0
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b == '(' { depth_p += 1 }
+            else if b == ')' { depth_p -= 1 }
+            else if (b == ' ' || b == '\t') && depth_p <= 0 {
+                break
+            }
+            i += 1
+        }
+        if i >= rest.len() { return .None }
+        rest = rest[i..rest.len()].trim()
+    }
+
+    let exported = false
+    if starts_with_kw(rest, "pub") {
+        exported = true
+        rest = rest[3..rest.len()].trim()
+    } else if starts_with_kw(rest, "priv") {
+        exported = false
+        rest = rest[4..rest.len()].trim()
+    }
+
+    if starts_with_kw(rest, "linear") || starts_with_kw(rest, "shareable") {
+        let kw_len: u64 = if starts_with_kw(rest, "linear") { 6 } else { 9 }
+        rest = rest[kw_len..rest.len()].trim()
+    }
+
+    let kind = ""
+    let kw_len: u64 = 0
+    if starts_with_kw(rest, "fn") {
+        kind = "fn"
+        kw_len = 2
+    } else if starts_with_kw(rest, "struct") {
+        kind = "struct"
+        kw_len = 6
+    } else if starts_with_kw(rest, "enum") {
+        kind = "enum"
+        kw_len = 4
+    } else if starts_with_kw(rest, "trait") {
+        kind = "trait"
+        kw_len = 5
+    } else if starts_with_kw(rest, "service") {
+        kind = "service"
+        kw_len = 7
+    } else if starts_with_kw(rest, "layer") {
+        kind = "layer"
+        kw_len = 5
+    } else if starts_with_kw(rest, "type") {
+        kind = "type"
+        kw_len = 4
+    } else {
+        return .None
+    }
+
+    let name = read_blood_sym_name(rest, kw_len)
+    if name.is_empty() { return .None }
+    .Some((name, kind, exported, clean_signature(code)))
+}

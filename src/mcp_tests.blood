@@ -1,0 +1,72 @@
+namespace bctx
+
+test "mcp initialize, tools/list, tools/call, notifications, and error handling" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.create_dir("/repo")?
+        std.sys.Fs.create_dir("/repo/src")?
+        std.sys.write_text(
+            "/repo/src/math.ts",
+            "export function addNumbers(a: number, b: number): number { return a + b; }\n",
+        )?
+        std.sys.write_text(
+            "/repo/src/app.ts",
+            "import { addNumbers } from \"./math\";\nexport function runApp(): number { return addNumbers(1, 2); }\n",
+        )?
+        let _ = index_repo("/repo")?
+
+        // initialize
+        let init_resp = handle_mcp_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert init_resp.is_some()
+        let init_str = init_resp ?? ""
+        assert init_str.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init_str.contains("\"name\":\"bctx\"")
+
+        // notification returns None
+        assert handle_mcp_line("/repo", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+
+        // tools/list returns all 4 tools
+        let list_str = handle_mcp_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"tools/list\"}") ?? ""
+        assert list_str.contains("\"id\":\"abc\"")
+        assert list_str.contains("\"repo_map\"")
+        assert list_str.contains("\"context_slice\"")
+        assert list_str.contains("\"impact_radius\"")
+        assert list_str.contains("\"fast_search\"")
+
+        // tools/call repo_map
+        let map_str = handle_mcp_line(
+            "/repo",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_map\",\"arguments\":{\"max_tokens\":400}}}",
+        ) ?? ""
+        assert map_str.contains("addNumbers")
+        assert map_str.contains("\"isError\":false")
+
+        // tools/call fast_search
+        let search_str = handle_mcp_line(
+            "/repo",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fast_search\",\"arguments\":{\"query\":\"addNumbers\",\"limit\":5}}}",
+        ) ?? ""
+        assert search_str.contains("src/math.ts")
+
+        // tools/call impact_radius
+        let imp_str = handle_mcp_line(
+            "/repo",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"impact_radius\",\"arguments\":{\"file_or_symbol\":\"addNumbers\"}}}",
+        ) ?? ""
+        assert imp_str.contains("src/app.ts")
+
+        // tools/call context_slice
+        let slice_str = handle_mcp_line(
+            "/repo",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"context_slice\",\"arguments\":{\"symbol_or_query\":\"addNumbers\",\"max_tokens\":400}}}",
+        ) ?? ""
+        assert slice_str.contains("runApp")
+
+        // unknown method returns -32601
+        let err_str = handle_mcp_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"bogus\"}") ?? ""
+        assert err_str.contains("-32601")
+
+        // parse error returns -32700
+        let parse_err = handle_mcp_line("/repo", "not json") ?? ""
+        assert parse_err.contains("-32700")
+    }
+}

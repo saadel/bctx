@@ -1,0 +1,251 @@
+/// Hand-written structural scanner for Python (`.py`, `.pyi`).
+namespace bctx
+
+priv struct PyOpenSym {
+    priv sym_idx: u64,
+    priv name: str,
+    priv indent: u64,
+}
+
+/// Scan a Python source file for defs, classes, methods, imports, calls, and type refs.
+pub fn scan_python(source: str) -> ScanResult {
+    let symbols: Vec<NewSymbol> = []
+    let edges: Vec<NewEdge> = []
+    let seen_edges: Set<str> = Set.new()
+    let stack: Vec<PyOpenSym> = []
+    let in_docstring = false
+    let doc_delim = ""
+    let awaiting_doc_for: Option<u64> = .None
+    let pending_comment = ""
+    let line_no: i64 = 0
+
+    let lines = source.lines()
+    for li in 0..lines.len() {
+        let raw_line = lines[li]
+        line_no += 1
+        let trimmed = raw_line.trim()
+
+        if in_docstring {
+            if find_substr_opt(trimmed, doc_delim) is .Some(end_idx) {
+                if awaiting_doc_for is .Some(sym_idx) {
+                    if symbols[sym_idx].doc.is_empty() {
+                        let d = trimmed[0..end_idx].trim()
+                        if !d.is_empty() { symbols[sym_idx].doc = d }
+                    }
+                    awaiting_doc_for = .None
+                }
+                in_docstring = false
+            } else if awaiting_doc_for is .Some(sym_idx) {
+                if symbols[sym_idx].doc.is_empty() && !trimmed.is_empty() {
+                    symbols[sym_idx].doc = trimmed
+                }
+            }
+            continue
+        }
+
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("#") {
+            let txt = trimmed[1..trimmed.len()].trim()
+            if !txt.is_empty() && pending_comment.is_empty() {
+                pending_comment = txt
+            }
+            continue
+        }
+
+        // Capture single-line or opening triple-quoted docstring right after def/class.
+        if awaiting_doc_for is .Some(sym_idx) {
+            if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+                let delim = trimmed[0..3].clone()
+                let rest = trimmed[3..trimmed.len()].clone()
+                if find_substr_opt(rest, delim) is .Some(end_idx) {
+                    symbols[sym_idx].doc = rest[0..end_idx].trim()
+                    awaiting_doc_for = .None
+                    continue
+                } else {
+                    let first = rest.trim()
+                    if !first.is_empty() { symbols[sym_idx].doc = first }
+                    doc_delim = delim
+                    in_docstring = true
+                    continue
+                }
+            } else {
+                awaiting_doc_for = .None
+            }
+        }
+
+        let indent = count_indent(raw_line)
+        let code = strip_line_comment(trimmed, "#").trim()
+        if code.is_empty() { continue }
+
+        // Close symbols whose block indentation has ended.
+        while !stack.is_empty() {
+            let last_idx = stack.len() - 1
+            if indent <= stack[last_idx].indent {
+                let sym_idx = stack[last_idx].sym_idx
+                symbols[sym_idx].end_line = line_no - 1
+                stack.truncate(last_idx)
+            } else {
+                break
+            }
+        }
+
+        // Imports: `import foo, bar` / `from foo.bar import baz, qux`
+        if starts_with_kw(code, "import") {
+            let src_sym = current_py_sym(stack)
+            let rest = code[6..code.len()].trim()
+            for part in rest.split(",") {
+                let p = part.trim()
+                let (mod_name, _) = read_py_dotted(p)
+                if !mod_name.is_empty() {
+                    push_unique_edge(src_sym, mod_name, "import", line_no, mut seen_edges, mut edges)
+                }
+            }
+            pending_comment = ""
+            continue
+        }
+        if starts_with_kw(code, "from") {
+            let src_sym = current_py_sym(stack)
+            let after_from = code[4..code.len()].trim()
+            if find_substr_opt(after_from, " import ") is .Some(imp_pos) {
+                let mod_name = after_from[0..imp_pos].trim()
+                if !mod_name.is_empty() {
+                    push_unique_edge(src_sym, mod_name, "import", line_no, mut seen_edges, mut edges)
+                }
+                let names_part = after_from[(imp_pos + 8)..after_from.len()].trim()
+                for part in names_part.split(",") {
+                    let item = part.trim()
+                    let (id, _) = read_ident(item, 0)
+                    if !id.is_empty() && id != "*" {
+                        push_unique_edge(src_sym, id, "import", line_no, mut seen_edges, mut edges)
+                    }
+                }
+            }
+            pending_comment = ""
+            continue
+        }
+
+        // Declarations: `def`, `async def`, `class`
+        let is_async = false
+        let decl_head = code.clone()
+        if starts_with_kw(decl_head, "async") {
+            is_async = true
+            decl_head = decl_head[5..decl_head.len()].trim()
+        }
+
+        if starts_with_kw(decl_head, "def") {
+            let _ = is_async
+            let (name, _) = read_ident(decl_head, skip_ws(decl_head, 3))
+            if !name.is_empty() {
+                let kind = if stack.is_empty() { "function" } else { "method" }
+                let exported = !name.starts_with("_")
+                let sig = join_multiline_sig(lines, li, "#")
+                let sym_idx = symbols.len()
+                symbols.push(NewSymbol {
+                    name: name.clone(),
+                    kind,
+                    signature: sig.clone(),
+                    start_line: line_no,
+                    end_line: line_no,
+                    exported,
+                    doc: pending_comment.clone(),
+                })
+                extract_type_refs(sig, name, line_no, mut seen_edges, mut edges)
+                // Handle single-line `def foo(): return bar()`.
+                if !code.ends_with(":") {
+                    let ci = code.len()
+                    while ci > 0 {
+                        ci -= 1
+                        if code.byte(ci) == ':' {
+                            let after_colon = code[(ci + 1)..code.len()].trim()
+                            if !after_colon.is_empty() {
+                                extract_calls(after_colon, name, line_no, mut seen_edges, mut edges)
+                            }
+                            break
+                        }
+                    }
+                }
+                stack.push(PyOpenSym { sym_idx, name, indent })
+                awaiting_doc_for = .Some(sym_idx)
+                pending_comment = ""
+                continue
+            }
+        }
+        if starts_with_kw(decl_head, "class") {
+            let (name, _) = read_ident(decl_head, skip_ws(decl_head, 5))
+            if !name.is_empty() {
+                let exported = !name.starts_with("_")
+                let sig = join_multiline_sig(lines, li, "#")
+                let sym_idx = symbols.len()
+                symbols.push(NewSymbol {
+                    name: name.clone(),
+                    kind: "class",
+                    signature: sig.clone(),
+                    start_line: line_no,
+                    end_line: line_no,
+                    exported,
+                    doc: pending_comment.clone(),
+                })
+                extract_type_refs(sig, name, line_no, mut seen_edges, mut edges)
+                // Handle single-line `def foo(): return bar()`.
+                if !code.ends_with(":") {
+                    let ci = code.len()
+                    while ci > 0 {
+                        ci -= 1
+                        if code.byte(ci) == ':' {
+                            let after_colon = code[(ci + 1)..code.len()].trim()
+                            if !after_colon.is_empty() {
+                                extract_calls(after_colon, name, line_no, mut seen_edges, mut edges)
+                            }
+                            break
+                        }
+                    }
+                }
+                stack.push(PyOpenSym { sym_idx, name, indent })
+                awaiting_doc_for = .Some(sym_idx)
+                pending_comment = ""
+                continue
+            }
+        }
+
+        // Ignore decorator lines from resetting doc comments.
+        if code.starts_with("@") {
+            continue
+        }
+
+        let src_sym = current_py_sym(stack)
+        extract_calls(code, src_sym, line_no, mut seen_edges, mut edges)
+        pending_comment = ""
+    }
+
+    while !stack.is_empty() {
+        let last_idx = stack.len() - 1
+        let sym_idx = stack[last_idx].sym_idx
+        symbols[sym_idx].end_line = line_no
+        stack.truncate(last_idx)
+    }
+
+    ScanResult { symbols, edges }
+}
+
+priv fn current_py_sym(stack: [PyOpenSym]) -> str {
+    if stack.is_empty() {
+        "<module>"
+    } else {
+        stack[stack.len() - 1].name.clone()
+    }
+}
+
+priv fn read_py_dotted(s: str) -> (str, u64) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ident_char(b) || b == '.' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == 0 { ("", 0) } else { (s[0..i].clone(), i) }
+}

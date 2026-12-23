@@ -1,0 +1,880 @@
+/// Core `bctx` retrieval tools with strict `max_tokens` budgeting (~4 chars/token).
+///
+/// Implements:
+///   - `repo_map(max_tokens)`
+///   - `context_slice(repo_root, symbol_or_query, max_tokens)`
+///   - `impact_radius(file_or_symbol)`
+///   - `fast_search(query, limit)`
+namespace bctx
+
+@derive(std.Json, Eq, Show)
+pub struct RepoMapFile {
+    pub path: str,
+    pub lang: str,
+    pub centrality: f64,
+    pub symbols: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RepoMapResult {
+    pub max_tokens: u64,
+    pub approx_tokens: u64,
+    pub truncated: bool,
+    pub files_included: u64,
+    pub files_total: u64,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContextSliceResult {
+    pub query: str,
+    pub found: bool,
+    pub symbol: str,
+    pub file_path: str,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub callers: Vec<str>,
+    pub callees: Vec<str>,
+    pub referenced_types: Vec<str>,
+    pub max_tokens: u64,
+    pub approx_tokens: u64,
+    pub truncated: bool,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImpactRadiusResult {
+    pub target: str,
+    pub downstream_files: Vec<str>,
+    pub downstream_symbols: Vec<str>,
+    pub test_files: Vec<str>,
+    pub hops_traversed: u64,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchHit {
+    pub name: str,
+    pub kind: str,
+    pub file_path: str,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub signature: str,
+    pub score: f64,
+    pub ref_count: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchResult {
+    pub query: str,
+    pub total_hits: u64,
+    pub hits: Vec<SearchHit>,
+    pub text: str,
+}
+
+/// Convert a token budget to a strict character budget (1 token ≈ 4 chars).
+pub fn token_char_budget(max_tokens: u64) -> u64 {
+    if max_tokens == 0 { 0 } else { max_tokens * 4 }
+}
+
+/// Approximate token count from character length (ceiling of len / 4).
+pub fn approx_tokens(text: str) -> u64 {
+    (text.len() + 3) / 4
+}
+
+/// Append `chunk` to `buf` only if it fits inside `max_chars` (returns `true` if appended).
+priv fn try_append_budget(mut buf: std.bytes.Bytes, chunk: str, max_chars: u64) -> bool {
+    if buf.len() + chunk.len() <= max_chars {
+        buf.push_str(chunk)
+        true
+    } else {
+        false
+    }
+}
+
+/// Truncate `text` safely at a UTF-8 char boundary within `max_chars`.
+pub fn clamp_chars(text: str, max_chars: u64) -> str {
+    if text.len() <= max_chars {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_chars)
+    text[0..cut].clone()
+}
+
+/// Return the leaf symbol name after the last `.` (e.g. `parse_u64` from `std.num.parse_u64`).
+priv fn short_sym_name(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            return name[(i + 1)..name.len()].clone()
+        }
+    }
+    name.clone()
+}
+
+/// Natural log approximation for positive `x` (used for BM25 IDF).
+priv fn approx_ln(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let v = x
+    let k: f64 = 0.0
+    while v >= 2.0 {
+        v = v * 0.5
+        k = k + 1.0
+    }
+    while v < 0.5 {
+        v = v * 2.0
+        k = k - 1.0
+    }
+    // Artanh series around 1: ln(v) = 2 * (y + y^3/3 + y^5/5), y = (v - 1)/(v + 1)
+    let y = (v - 1.0) / (v + 1.0)
+    let y2 = y * y
+    let ln_v = 2.0 * (y + (y * y2) / 3.0 + (y * y2 * y2) / 5.0)
+    k * 0.6931471805599453 + ln_v
+}
+
+/// Build a map from destination symbol name to incoming reference count.
+priv fn build_ref_count_map() -> Map<str, i64> needs { sql.Db } fails { sql.Error } {
+    let counts = list_ref_counts()?
+    let m: Map<str, i64> = Map.new()
+    for rc in move counts {
+        m.insert(rc.dst_name, rc.cnt)
+    }
+    m
+}
+
+/// Compute file-level graph centrality scores using weighted in-degree + 2-step
+/// PageRank-style propagation over symbol and import edges.
+priv fn compute_file_centrality(
+    files: [FileRow],
+    syms: [SymbolRow],
+    edges: [FileEdgeRow],
+) -> Map<str, f64> {
+    let sym_to_file: Map<str, str> = Map.new()
+    for s in syms {
+        if !sym_to_file.contains(s.name) {
+            sym_to_file.insert(s.name.clone(), s.file_path.clone())
+        }
+    }
+
+    // Map stem (e.g. "utils" for "src/utils.ts") to file paths for import edge matching.
+    let stem_to_file: Map<str, str> = Map.new()
+    let scores: Map<str, f64> = Map.new()
+    let in_deg: Map<str, f64> = Map.new()
+    for f in files {
+        let b = base_name(f.path)
+        let stem = strip_ext(b)
+        if !stem.is_empty() && !stem_to_file.contains(stem) {
+            stem_to_file.insert(stem, f.path.clone())
+        }
+        scores.insert(f.path.clone(), 1.0)
+        in_deg.insert(f.path.clone(), 0.0)
+    }
+
+    // Collect directed file -> file edges (src_path -> dst_path).
+    let f_edges: Vec<(str, str)> = []
+    let out_deg: Map<str, f64> = Map.new()
+    for e in edges {
+        let dst_file_opt: Option<str> = match sym_to_file.get_view(e.dst_name) {
+            .Some(fp) => .Some(fp.to_owned()),
+            .None => {
+                if e.edge_kind == "import" {
+                    let mod_base = base_name(e.dst_name)
+                    let mod_stem = strip_ext(mod_base)
+                    match stem_to_file.get_view(mod_stem) {
+                        .Some(fp) => .Some(fp.to_owned()),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+        }
+        if dst_file_opt is .Some(dst_path) {
+            if dst_path != e.src_path {
+                let prev_in = in_deg.lookup(dst_path) ?? 0.0
+                in_deg.insert(dst_path.clone(), prev_in + 1.0)
+                let prev_out = out_deg.lookup(e.src_path) ?? 0.0
+                out_deg.insert(e.src_path.clone(), prev_out + 1.0)
+                f_edges.push((e.src_path.clone(), dst_path))
+            }
+        }
+    }
+
+    // 2 iterations of PageRank-style score propagation (damping = 0.85).
+    for _ in 0..2 {
+        let next: Map<str, f64> = Map.new()
+        for f in files {
+            next.insert(f.path.clone(), 0.15)
+        }
+        for pair in f_edges {
+            let src = pair.0
+            let dst = pair.1
+            let src_score = scores.lookup(src) ?? 1.0
+            let od = out_deg.lookup(src) ?? 1.0
+            let contrib = 0.85 * (src_score / if od > 0.0 { od } else { 1.0 })
+            let cur = next.lookup(dst) ?? 0.15
+            next.insert(dst.clone(), cur + contrib)
+        }
+        scores = next
+    }
+
+    // Slight boost for non-test files with direct in-degree.
+    for f in files {
+        let base_s = scores.lookup(f.path) ?? 0.15
+        let id_bonus = (in_deg.lookup(f.path) ?? 0.0) * 0.25
+        let test_penalty: f64 = if f.is_test != 0 { 0.5 } else { 1.0 }
+        scores.insert(f.path.clone(), (base_s + id_bonus) * test_penalty)
+    }
+    scores
+}
+
+priv fn strip_ext(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+/// Tool 1: Compressed repository map ranked by graph centrality within `max_tokens`.
+pub fn repo_map(max_tokens: u64) -> RepoMapResult needs { sql.Db } fails { sql.Error } {
+    let max_chars = token_char_budget(max_tokens)
+    let files = list_files()?
+    let exported = list_exported_symbols()?
+    let all_syms = list_all_symbols()?
+    let edges = list_all_file_edges()?
+    let centrality = compute_file_centrality(files, all_syms, edges)
+
+    // Group exported symbols by file path.
+    let by_file: Map<str, Vec<SymbolRow>> = Map.new()
+    for sym in move exported {
+        let fp = sym.file_path.clone()
+        match by_file.get_view(fp) {
+            .Some(_) => {
+                let list = by_file.remove(fp) ?? []
+                list.push(move sym)
+                by_file.insert(fp, move list)
+            }
+            .None => {
+                let list: Vec<SymbolRow> = [move sym]
+                by_file.insert(fp, move list)
+            }
+        }
+    }
+
+    // Sort files by centrality descending, then path ascending.
+    let ranked: Vec<(str, f64)> = []
+    for f in files {
+        let sc = centrality.lookup(f.path) ?? 0.0
+        ranked.push((f.path.clone(), sc))
+    }
+    ranked.sort_by() { a, b =>
+        let c = b.1.cmp(a.1)
+        if c == .Equal { a.0.cmp(b.0) } else { c }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let files_included: u64 = 0
+    let truncated = false
+
+    for entry in ranked {
+        let fp = entry.0
+        let header = "${fp}:\n"
+        if out.len() + header.len() > max_chars {
+            truncated = true
+            break
+        }
+        out.push_str(header)
+        files_included += 1
+        if by_file.get_view(fp) is .Some(sym_list) {
+            for s in sym_list.view_of() {
+                let line = "  ${s.signature} [L${s.start_line}]\n"
+                if out.len() + line.len() <= max_chars {
+                    out.push_str(line)
+                } else {
+                    truncated = true
+                    break
+                }
+            }
+        }
+        if truncated {
+            break
+        }
+    }
+
+    let text = try { out.to_str()? } catch { _ => "" }
+    let final_text = clamp_chars(text, max_chars)
+    RepoMapResult {
+        max_tokens,
+        approx_tokens: approx_tokens(final_text),
+        truncated,
+        files_included,
+        files_total: files.len(),
+        text: final_text,
+    }
+}
+
+/// Read lines `start_line..=end_line` (1-indexed) from `abs_path`.
+priv fn read_line_range(abs_path: str, start_line: i64, end_line: i64) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(abs_path)? } catch { _ => return "" }
+    let out = std.bytes.Bytes.new()
+    let cur: i64 = 0
+    let hi = if end_line < start_line { start_line } else { end_line }
+    for line in text.lines() {
+        cur += 1
+        if cur >= start_line && cur <= hi {
+            out.push_str("${cur}| ${line}\n")
+        }
+        if cur > hi {
+            break
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// Tool 2: Focused context slice for a target symbol or query packed within `max_tokens`.
+pub fn context_slice(
+    repo_root: str,
+    symbol_or_query: str,
+    max_tokens: u64,
+) -> ContextSliceResult needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let max_chars = token_char_budget(max_tokens)
+    let exact = find_symbols_exact(symbol_or_query)?
+    let target_opt: Option<SymbolRow> = if !exact.is_empty() {
+        .Some(exact[0].clone())
+    } else {
+        let sr = fast_search(symbol_or_query, 1)?
+        if !sr.hits.is_empty() {
+            let h = sr.hits[0].clone()
+            let hits = find_symbols_exact(h.name)?
+            let chosen: Option<SymbolRow> = .None
+            for row in hits {
+                if row.file_path == h.file_path && row.start_line == h.start_line {
+                    chosen = .Some(row.clone())
+                    break
+                }
+            }
+            if chosen.is_none() && !hits.is_empty() {
+                chosen = .Some(hits[0].clone())
+            }
+            chosen
+        } else {
+            .None
+        }
+    }
+
+    let .Some(target) = target_opt else {
+        let msg = clamp_chars("No symbol found matching '${symbol_or_query}'.", max_chars)
+        return ContextSliceResult {
+            query: symbol_or_query.clone(),
+            found: false,
+            symbol: "",
+            file_path: "",
+            start_line: 0,
+            end_line: 0,
+            callers: [],
+            callees: [],
+            referenced_types: [],
+            max_tokens,
+            approx_tokens: approx_tokens(msg),
+            truncated: false,
+            text: msg,
+        }
+    }
+
+    let callers: Vec<str> = []
+    let seen_callers: Set<str> = Set.new()
+    let incoming = list_incoming_edges(target.name)?
+    for e in incoming {
+        if e.edge_kind == "call" {
+            let label = "${e.src_symbol} (${e.src_path})"
+            if seen_callers.insert(label.clone()) {
+                callers.push(label)
+            }
+        }
+    }
+
+    let callees: Vec<str> = []
+    let seen_callees: Set<str> = Set.new()
+    let ref_types: Vec<str> = []
+    let seen_types: Set<str> = Set.new()
+    let outgoing = list_outgoing_edges(target.file_id, target.name)?
+    for e in outgoing {
+        if e.edge_kind == "call" {
+            if seen_callees.insert(e.dst_name.clone()) {
+                callees.push(e.dst_name.clone())
+            }
+        } else if e.edge_kind == "type_ref" {
+            if seen_types.insert(e.dst_name.clone()) {
+                ref_types.push(e.dst_name.clone())
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let truncated = false
+    let header = "## ${target.kind} ${target.name} (${target.file_path}:${target.start_line}-${target.end_line})\n"
+    if !try_append_budget(mut out, header, max_chars) {
+        truncated = true
+    }
+
+    let abs_path = join_path(repo_root, target.file_path)
+    let snippet = read_line_range(abs_path, target.start_line, target.end_line)
+    if snippet.is_empty() {
+        snippet = "${target.signature}\n"
+    }
+    if !truncated {
+        if !try_append_budget(mut out, snippet, max_chars) {
+            let remain = if max_chars > out.len() { max_chars - out.len() } else { 0 }
+            if remain > 16 {
+                out.push_str(clamp_chars(snippet, remain - 4))
+                out.push_str("...\n")
+            }
+            truncated = true
+        }
+    }
+
+    if !truncated && !ref_types.is_empty() {
+        let tbuf = std.bytes.Bytes.new()
+        tbuf.push_str("\n### Referenced types\n")
+        for tn in ref_types {
+            let defs = find_symbols_exact(tn)?
+            if !defs.is_empty() {
+                tbuf.push_str("- ${defs[0].signature} (${defs[0].file_path}:${defs[0].start_line})\n")
+            } else {
+                tbuf.push_str("- ${tn}\n")
+            }
+        }
+        let ts = try { tbuf.to_str()? } catch { _ => "" }
+        if !try_append_budget(mut out, ts, max_chars) {
+            truncated = true
+        }
+    }
+
+    if !truncated && !callers.is_empty() {
+        let cbuf = std.bytes.Bytes.new()
+        cbuf.push_str("\n### Callers\n")
+        for c in callers {
+            cbuf.push_str("- ${c}\n")
+        }
+        let cs = try { cbuf.to_str()? } catch { _ => "" }
+        if !try_append_budget(mut out, cs, max_chars) {
+            truncated = true
+        }
+    }
+
+    if !truncated && !callees.is_empty() {
+        let cbuf = std.bytes.Bytes.new()
+        cbuf.push_str("\n### Callees\n")
+        for c in callees {
+            let defs = find_symbols_exact(c)?
+            if !defs.is_empty() {
+                cbuf.push_str("- ${defs[0].signature} (${defs[0].file_path}:${defs[0].start_line})\n")
+            } else {
+                cbuf.push_str("- ${c}\n")
+            }
+        }
+        let cs = try { cbuf.to_str()? } catch { _ => "" }
+        if !try_append_budget(mut out, cs, max_chars) {
+            truncated = true
+        }
+    }
+
+    let raw_text = try { out.to_str()? } catch { _ => "" }
+    let final_text = clamp_chars(raw_text, max_chars)
+    ContextSliceResult {
+        query: symbol_or_query.clone(),
+        found: true,
+        symbol: target.name,
+        file_path: target.file_path,
+        start_line: target.start_line,
+        end_line: target.end_line,
+        callers,
+        callees,
+        referenced_types: ref_types,
+        max_tokens,
+        approx_tokens: approx_tokens(final_text),
+        truncated,
+        text: final_text,
+    }
+}
+
+/// Tool 3: Transitive downstream impact radius for a file path or symbol name.
+/// Queries incoming edges per frontier name via `idx_edges_dst` so it scales
+/// cleanly to repositories with hundreds of thousands of edges.
+pub fn impact_radius(file_or_symbol: str) -> ImpactRadiusResult needs { sql.Db } fails { sql.Error } {
+    let norm = normalize_rel_path(file_or_symbol)
+    let matched_file_paths: Set<str> = Set.new()
+    let seed_names: Vec<str> = []
+    let visited_names: Set<str> = Set.new()
+
+    // Check matching files without loading symbols/edges upfront.
+    let all_files = list_files()?
+    for f in all_files {
+        if f.path == norm || f.path.ends_with("/${norm}") || base_name(f.path) == norm {
+            matched_file_paths.insert(f.path.clone())
+            let stem = strip_ext(base_name(f.path))
+            if !stem.is_empty() && visited_names.insert(stem.clone()) {
+                seed_names.push(stem)
+            }
+            let syms_in_file = list_symbols_for_file(f.path)?
+            for s in syms_in_file {
+                if visited_names.insert(s.name.clone()) {
+                    seed_names.push(s.name.clone())
+                }
+            }
+        }
+    }
+
+    // Also seed the literal query name as a symbol target.
+    if visited_names.insert(file_or_symbol.clone()) {
+        seed_names.push(file_or_symbol.clone())
+    }
+
+    // BFS over incoming edges up to 6 hops (bounded frontier to stay fast on giant hubs).
+    let downstream_files_set: Set<str> = Set.new()
+    let downstream_syms_set: Set<str> = Set.new()
+    let test_files_set: Set<str> = Set.new()
+    let frontier = seed_names
+    let hops: u64 = 0
+
+    while !frontier.is_empty() && hops < 6 {
+        let next_frontier: Vec<str> = []
+        let progressed = false
+        for target_name in frontier {
+            let incoming = list_incoming_edges(target_name)?
+            for e in incoming {
+                if matched_file_paths.contains(e.src_path) && hops == 0 && e.src_symbol == target_name {
+                    continue
+                }
+                progressed = true
+                if e.is_test != 0 || is_test_path(e.src_path) {
+                    test_files_set.insert(e.src_path.clone())
+                } else {
+                    downstream_files_set.insert(e.src_path.clone())
+                }
+                if !e.src_symbol.is_empty() && e.src_symbol != "<module>" {
+                    downstream_syms_set.insert("${e.src_symbol} (${e.src_path})")
+                    if next_frontier.len() < 256 && visited_names.insert(e.src_symbol.clone()) {
+                        next_frontier.push(e.src_symbol.clone())
+                    }
+                }
+            }
+        }
+        if progressed {
+            hops += 1
+        }
+        frontier = next_frontier
+    }
+
+    let downstream_files: Vec<str> = []
+    for p in downstream_files_set.items_view() {
+        downstream_files.push(p.clone())
+    }
+    downstream_files.sort()
+
+    let downstream_symbols: Vec<str> = []
+    for s in downstream_syms_set.items_view() {
+        downstream_symbols.push(s.clone())
+    }
+    downstream_symbols.sort()
+
+    let test_files: Vec<str> = []
+    for t in test_files_set.items_view() {
+        test_files.push(t.clone())
+    }
+    test_files.sort()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("Impact radius for: ${file_or_symbol}\n")
+    out.push_str("Downstream files (${downstream_files.len()}):\n")
+    for p in downstream_files { out.push_str("  - ${p}\n") }
+    out.push_str("Downstream symbols (${downstream_symbols.len()}):\n")
+    for s in downstream_symbols { out.push_str("  - ${s}\n") }
+    out.push_str("Test files (${test_files.len()}):\n")
+    for t in test_files { out.push_str("  - ${t}\n") }
+    let text = try { out.to_str()? } catch { _ => "" }
+
+    ImpactRadiusResult {
+        target: file_or_symbol.clone(),
+        downstream_files,
+        downstream_symbols,
+        test_files,
+        hops_traversed: hops,
+        text,
+    }
+}
+
+/// Tokenize text into lowercase alphanumeric tokens (splitting camelCase too).
+priv fn tokenize_query(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            // Split camelCase boundary: lower -> upper.
+            if cur.len() > 0 && b >= 'A' && b <= 'Z' {
+                let prev = text.byte(i - 1)
+                if prev >= 'a' && prev <= 'z' {
+                    let tok = try { cur.to_str()? } catch { _ => "" }
+                    if !tok.is_empty() { tokens.push(tok) }
+                    cur.clear()
+                }
+            }
+            let lc = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            cur.push_byte(lc)
+        } else if cur.len() > 0 {
+            let tok = try { cur.to_str()? } catch { _ => "" }
+            if !tok.is_empty() { tokens.push(tok) }
+            cur.clear()
+        }
+        i += 1
+    }
+    if cur.len() > 0 {
+        let tok = try { cur.to_str()? } catch { _ => "" }
+        if !tok.is_empty() { tokens.push(tok) }
+    }
+    tokens
+}
+
+/// Extract lowercase trigrams from a string for substring fuzzy matching.
+priv fn trigrams_of(s: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let lower = ascii_lower(s)
+    if lower.len() < 3 {
+        if !lower.is_empty() { out.insert(lower) }
+        return out
+    }
+    let i: u64 = 0
+    while i + 3 <= lower.len() {
+        let cut_a = lower.floor_char_boundary(i)
+        let cut_b = lower.floor_char_boundary(i + 3)
+        if cut_b > cut_a {
+            out.insert(lower[cut_a..cut_b].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Build a safe FTS5 MATCH query from raw user input.
+priv fn build_fts_query(raw: str) -> str {
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if ok {
+            cur.push_byte(b)
+        } else if cur.len() > 0 {
+            let p = try { cur.to_str()? } catch { _ => "" }
+            if !p.is_empty() { parts.push("\"${p}\"*") }
+            cur.clear()
+        }
+    }
+    if cur.len() > 0 {
+        let p = try { cur.to_str()? } catch { _ => "" }
+        if !p.is_empty() { parts.push("\"${p}\"*") }
+    }
+    std.text.join(parts, " OR ")
+}
+
+/// Tool 4: Hybrid FTS5 + BM25 + exact/trigram symbol search ranked by reference count.
+pub fn fast_search(query: str, limit: u64) -> SearchResult needs { sql.Db } fails { sql.Error } {
+    let q_trim = query.trim()
+    let q_lower = ascii_lower(q_trim)
+    if q_lower.is_empty() {
+        return SearchResult { query: query.clone(), total_hits: 0, hits: [], text: "Empty query." }
+    }
+
+    let counts = get_counts()?
+    let fts_ids: Set<i64> = Set.new()
+    let fts_q = build_fts_query(q_trim)
+    let fts_rows: Vec<SymbolRow> = if !fts_q.is_empty() {
+        try { fts_match_symbols(fts_q, 250)? } catch { _ => [] }
+    } else {
+        []
+    }
+    for r in fts_rows {
+        fts_ids.insert(r.id)
+    }
+
+    // Use indexed candidate lookup on large repos (avoids loading 100k+ symbols per query).
+    let use_fast_path = counts.symbols > 2000
+    let candidate_syms: Vec<SymbolRow> = if use_fast_path {
+        let seen_ids: Set<i64> = Set.new()
+        let cands: Vec<SymbolRow> = []
+        for r in fts_rows {
+            if seen_ids.insert(r.id) {
+                cands.push(r.clone())
+            }
+        }
+        let like_rows = list_symbols_like("%${q_trim}%", 250)?
+        for r in move like_rows {
+            if seen_ids.insert(r.id) {
+                cands.push(move r)
+            }
+        }
+        cands
+    } else {
+        list_all_symbols()?
+    }
+    let ref_counts: Map<str, i64> = if use_fast_path {
+        Map.new()
+    } else {
+        build_ref_count_map()?
+    }
+    let all_syms = candidate_syms
+
+    let q_tokens = tokenize_query(q_trim)
+    let q_trigrams = trigrams_of(q_lower)
+
+    // Precompute corpus stats for Okapi BM25.
+    let n_docs = all_syms.len().to_f64()
+    if n_docs < 1.0 { n_docs = 1.0 }
+    let doc_freqs: Map<str, u64> = Map.new()
+    let total_len: f64 = 0.0
+    let doc_tokens_list: Vec<Vec<str>> = Vec.with_capacity(all_syms.len())
+
+    for s in all_syms {
+        let doc_str = "${s.name} ${s.name} ${s.signature} ${s.file_path}"
+        let toks = tokenize_query(doc_str)
+        total_len = total_len + toks.len().to_f64()
+        let seen_doc: Set<str> = Set.new()
+        for t in toks {
+            if seen_doc.insert(t.clone()) {
+                let prev = doc_freqs.lookup(t) ?? 0u64
+                doc_freqs.insert(t.clone(), prev + 1)
+            }
+        }
+        doc_tokens_list.push(move toks)
+    }
+    let avgdl = total_len / n_docs
+    if avgdl < 1.0 { avgdl = 1.0 }
+
+    let k1: f64 = 1.2
+    let b_param: f64 = 0.75
+    let hits: Vec<SearchHit> = []
+
+    for i in 0..all_syms.len() {
+        let sym = all_syms[i]
+        let name_lower = ascii_lower(sym.name)
+        let sig_lower = ascii_lower(sym.signature)
+        let path_lower = ascii_lower(sym.file_path)
+
+        let exact_bonus: f64 = 0.0
+        let short_lower = short_sym_name(name_lower)
+        if name_lower == q_lower || short_lower == q_lower {
+            exact_bonus = 20.0
+        } else if name_lower.starts_with(q_lower) || short_lower.starts_with(q_lower) {
+            exact_bonus = 10.0
+        } else if name_lower.contains(q_lower) {
+            exact_bonus = 6.0
+        } else if sig_lower.contains(q_lower) || path_lower.contains(q_lower) {
+            exact_bonus = 2.0
+        }
+
+        // Okapi BM25 over split tokens.
+        let toks = doc_tokens_list[i]
+        let dl = toks.len().to_f64()
+        let bm25: f64 = 0.0
+        for qt in q_tokens {
+            let tf: f64 = 0.0
+            for dt in toks {
+                if dt == qt || dt.starts_with(qt) {
+                    tf = tf + 1.0
+                }
+            }
+            if tf > 0.0 {
+                let df = (doc_freqs.lookup(qt) ?? 1u64).to_f64()
+                let idf = approx_ln(((n_docs - df + 0.5) / (df + 0.5)) + 1.0)
+                let num = tf * (k1 + 1.0)
+                let den = tf + k1 * (1.0 - b_param + b_param * (dl / avgdl))
+                bm25 = bm25 + idf * (num / den)
+            }
+        }
+
+        // Trigram overlap score (handles partial/typo-ish identifiers).
+        let tri_score: f64 = 0.0
+        if q_trigrams.len() > 0 && exact_bonus < 6.0 {
+            let d_tri = trigrams_of(name_lower)
+            let overlap: u64 = 0
+            for tg in q_trigrams.items_view() {
+                if d_tri.contains(tg.clone()) {
+                    overlap += 1
+                }
+            }
+            if overlap > 0 {
+                let ratio = overlap.to_f64() / q_trigrams.len().to_f64()
+                if ratio >= 0.4 {
+                    tri_score = ratio * 3.0
+                }
+            }
+        }
+
+        let fts_bonus: f64 = if fts_ids.contains(sym.id) { 2.5 } else { 0.0 }
+        let base_score = exact_bonus + bm25 + tri_score + fts_bonus
+        if base_score <= 0.0 {
+            continue
+        }
+
+        let refs = if use_fast_path {
+            count_refs_for(sym.name)?
+        } else {
+            ref_counts.lookup(sym.name) ?? 0i64
+        }
+        let ref_boost = 1.0 + approx_ln(1.0 + refs.to_f64()) * 0.35
+        let exp_boost: f64 = if sym.exported != 0 { 1.1 } else { 1.0 }
+        let final_score = base_score * ref_boost * exp_boost
+
+        hits.push(SearchHit {
+            name: sym.name.clone(),
+            kind: sym.kind.clone(),
+            file_path: sym.file_path.clone(),
+            start_line: sym.start_line,
+            end_line: sym.end_line,
+            signature: sym.signature.clone(),
+            score: final_score,
+            ref_count: refs,
+        })
+    }
+
+    hits.sort_by() { a, b =>
+        let c = b.score.cmp(a.score)
+        if c == .Equal {
+            let rc = b.ref_count.cmp(a.ref_count)
+            if rc == .Equal { a.name.cmp(b.name) } else { rc }
+        } else {
+            c
+        }
+    }
+
+    let total_hits = hits.len()
+    let cap = if limit == 0 { 15u64 } else { limit }
+    if hits.len() > cap {
+        hits.truncate(cap)
+    }
+
+    let out = std.bytes.Bytes.new()
+    if hits.is_empty() {
+        out.push_str("No matches for '${query}'.")
+    } else {
+        for h in hits {
+            out.push_str("${h.name} (${h.kind}) — ${h.file_path}:${h.start_line} [refs=${h.ref_count}]\n  ${h.signature}\n")
+        }
+    }
+    let text = try { out.to_str()? } catch { _ => "" }
+
+    SearchResult {
+        query: query.clone(),
+        total_hits,
+        hits,
+        text,
+    }
+}

@@ -1,0 +1,87 @@
+namespace bctx
+
+test "glob_match covers wildcards and double-star" {
+    assert glob_match("*.ts", "index.ts")
+    assert !glob_match("*.ts", "src/index.ts")
+    assert glob_match("**/*.ts", "src/a/b.ts")
+    assert glob_match("*.generated.ts", "api.generated.ts")
+    assert glob_match("foo?.py", "foo1.py")
+    assert !glob_match("foo?.py", "foo12.py")
+    assert glob_match("dist/**", "dist/bundle.js")
+}
+
+test "walk_repo respects .gitignore, default skips, and binary detection on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/repo")?
+        std.sys.Fs.create_dir("/repo/src")?
+        std.sys.Fs.create_dir("/repo/src/sub")?
+        std.sys.Fs.create_dir("/repo/node_modules")?
+        std.sys.Fs.create_dir("/repo/generated")?
+        std.sys.Fs.create_dir("/repo/.git")?
+        std.sys.Fs.create_dir("/repo/.bctx")?
+        std.sys.Fs.create_dir("/repo/tests")?
+
+        std.sys.write_text("/repo/.gitignore", "generated/\n*.gen.ts\n!generated/keep.ts\n# comment\n")?
+        std.sys.write_text("/repo/src/app.ts", "export function main() {}\n")?
+        std.sys.write_text("/repo/src/sub/util.py", "def helper():\n    pass\n")?
+        std.sys.write_text("/repo/src/lib.blood", "pub fn ok() -> bool { true }\n")?
+        std.sys.write_text("/repo/src/api.gen.ts", "export const x = 1\n")?
+        std.sys.write_text("/repo/src/logo.png", "not really png")?
+        std.sys.write_text("/repo/src/readme.md", "# docs\n")?
+        std.sys.write_text("/repo/generated/skip.ts", "export const a = 1\n")?
+        std.sys.write_text("/repo/generated/keep.ts", "export const k = 1\n")?
+        std.sys.write_text("/repo/node_modules/pkg.js", "module.exports = {}\n")?
+        std.sys.write_text("/repo/.git/config", "core")?
+        std.sys.write_text("/repo/.bctx/index.db", "db")?
+        std.sys.write_text("/repo/tests/test_util.py", "def test_h(): pass\n")?
+
+        // Nested .gitignore
+        std.sys.write_text("/repo/src/sub/.gitignore", "secret.py\n")?
+        std.sys.write_text("/repo/src/sub/secret.py", "KEY = 'x'\n")?
+
+        let files = walk_repo("/repo")?
+        let rels: Vec<str> = []
+        for f in files {
+            rels.push(f.rel_path.clone())
+        }
+        assert rels.contains("src/app.ts")
+        assert rels.contains("src/sub/util.py")
+        assert rels.contains("src/lib.blood")
+        assert rels.contains("tests/test_util.py")
+        assert !rels.contains("src/api.gen.ts")
+        assert !rels.contains("src/logo.png")
+        assert !rels.contains("src/readme.md")
+        assert !rels.contains("generated/skip.ts")
+        assert !rels.contains("node_modules/pkg.js")
+        assert !rels.contains(".git/config")
+        assert !rels.contains(".bctx/index.db")
+        assert !rels.contains("src/sub/secret.py")
+
+        // Verify test detection
+        let found_test = false
+        for f in files {
+            if f.rel_path == "tests/test_util.py" {
+                assert f.is_test
+                found_test = true
+            }
+            if f.rel_path == "src/app.ts" {
+                assert !f.is_test
+            }
+        }
+        assert found_test
+    }
+}
+
+test "hash_str_hex is deterministic and detects changes" {
+    let h1 = hash_str_hex("export function foo() { return 1 }")
+    let h2 = hash_str_hex("export function foo() { return 1 }")
+    let h3 = hash_str_hex("export function foo() { return 2 }")
+    assert h1.len() == 16
+    assert h1 == h2
+    assert h1 != h3
+}
+
+test "is_binary_bytes detects NUL byte" {
+    assert is_binary_bytes([65u8, 66u8, 0u8, 67u8])
+    assert !is_binary_bytes(std.bytes.of_str("hello world\n"))
+}

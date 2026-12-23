@@ -1,0 +1,295 @@
+/// Hand-written structural scanner for TypeScript, TSX, JavaScript, and JSX.
+namespace bctx
+
+priv struct TsOpenSym {
+    priv sym_idx: u64,
+    priv name: str,
+    priv open_depth: i64,
+}
+
+/// Scan a TypeScript or JavaScript source file for symbols, imports, calls, and type refs.
+pub fn scan_ts_js(source: str) -> ScanResult {
+    let symbols: Vec<NewSymbol> = []
+    let edges: Vec<NewEdge> = []
+    let seen_edges: Set<str> = Set.new()
+    let stack: Vec<TsOpenSym> = []
+    let depth: i64 = 0
+    let in_block_comment = false
+    let pending_doc = ""
+    let line_no: i64 = 0
+
+    let lines = source.lines()
+    for li in 0..lines.len() {
+        let raw_line = lines[li]
+        line_no += 1
+        let trimmed = raw_line.trim()
+
+        // Track multi-line /* ... */ comments loosely for doc extraction.
+        if in_block_comment {
+            if find_substr_opt(trimmed, "*/") is .Some(end_idx) {
+                in_block_comment = false
+                let rest = trimmed[(end_idx + 2)..trimmed.len()].trim()
+                if rest.is_empty() { continue }
+                trimmed = rest
+            } else {
+                if pending_doc.is_empty() {
+                    let doc_part = trimmed
+                    if doc_part.starts_with("*") {
+                        doc_part = doc_part[1..doc_part.len()].trim()
+                    }
+                    if !doc_part.is_empty() {
+                        pending_doc = doc_part
+                    }
+                }
+                continue
+            }
+        }
+        if trimmed.starts_with("/**") || trimmed.starts_with("/*") {
+            let start_off: u64 = if trimmed.starts_with("/**") { 3 } else { 2 }
+            if find_substr_opt(trimmed, "*/") is .Some(end_idx) {
+                if end_idx >= start_off {
+                    let doc_txt = trimmed[start_off..end_idx].trim()
+                    if !doc_txt.is_empty() { pending_doc = doc_txt }
+                }
+                let rest = trimmed[(end_idx + 2)..trimmed.len()].trim()
+                if rest.is_empty() { continue }
+                trimmed = rest
+            } else {
+                let first = trimmed[start_off..trimmed.len()].trim()
+                if !first.is_empty() { pending_doc = first }
+                in_block_comment = true
+                continue
+            }
+        }
+        if trimmed.starts_with("//") {
+            let doc_txt = trimmed[2..trimmed.len()].trim()
+            if doc_txt.starts_with("/") {
+                doc_txt = doc_txt[1..doc_txt.len()].trim()
+            }
+            if !doc_txt.is_empty() && pending_doc.is_empty() {
+                pending_doc = doc_txt
+            }
+            continue
+        }
+        if trimmed.is_empty() {
+            pending_doc = ""
+            continue
+        }
+
+        let code = strip_line_comment(trimmed, "//").trim()
+        if code.is_empty() { continue }
+
+        // Check imports and re-exports.
+        if starts_with_kw(code, "import") || (starts_with_kw(code, "export") && code.contains(" from ")) {
+            let current_src = current_ts_sym(stack)
+            if find_substr_opt(code, "from") is .Some(from_pos) {
+                if read_quoted(code, from_pos + 4) is .Some(mod_path) {
+                    push_unique_edge(current_src, mod_path, "import", line_no, mut seen_edges, mut edges)
+                }
+            } else if read_quoted(code, 6) is .Some(mod_path) {
+                push_unique_edge(current_src, mod_path, "import", line_no, mut seen_edges, mut edges)
+            }
+            pending_doc = ""
+            depth += brace_delta(code, "//")
+            continue
+        }
+
+        // Check CommonJS require("...")
+        if find_substr_opt(code, "require(") is .Some(req_pos) {
+            if read_quoted(code, req_pos + 8) is .Some(mod_path) {
+                push_unique_edge(current_ts_sym(stack), mod_path, "import", line_no, mut seen_edges, mut edges)
+            }
+        }
+
+        let prev_depth = depth
+        let delta = brace_delta(code, "//")
+        let decl = parse_ts_decl(code, prev_depth, stack)
+
+        match decl {
+            .Some((name, kind, exported, raw_sig)) => {
+                let sig = if raw_sig.contains("(") && !raw_sig.contains(")") {
+                    join_multiline_sig(lines, li, "//")
+                } else {
+                    raw_sig
+                }
+                let sym_idx = symbols.len()
+                symbols.push(NewSymbol {
+                    name: name.clone(),
+                    kind: kind.clone(),
+                    signature: sig.clone(),
+                    start_line: line_no,
+                    end_line: line_no,
+                    exported,
+                    doc: pending_doc.clone(),
+                })
+                extract_type_refs(sig, name, line_no, mut seen_edges, mut edges)
+                // Also extract calls on single-line bodies (`const foo = () => bar()` or `function f() { bar() }`).
+                if kind == "function" || kind == "method" || kind == "const" {
+                    if find_substr_opt(code, "{") is .Some(bpos) {
+                        let body = code[(bpos + 1)..code.len()].clone()
+                        extract_calls(body, name, line_no, mut seen_edges, mut edges)
+                    } else if find_substr_opt(code, "=") is .Some(eq_pos) {
+                        let rhs = code[(eq_pos + 1)..code.len()].clone()
+                        extract_calls(rhs, name, line_no, mut seen_edges, mut edges)
+                    }
+                }
+                if delta > 0 {
+                    stack.push(TsOpenSym { sym_idx, name, open_depth: prev_depth })
+                } else if kind == "interface" || kind == "class" {
+                    if code.contains("{") && !code.contains("}") {
+                        stack.push(TsOpenSym { sym_idx, name, open_depth: prev_depth })
+                    }
+                }
+                pending_doc = ""
+            }
+            .None => {
+                let src_sym = current_ts_sym(stack)
+                extract_calls(code, src_sym, line_no, mut seen_edges, mut edges)
+                pending_doc = ""
+            }
+        }
+
+        depth = prev_depth + delta
+        if depth < 0 { depth = 0 }
+
+        // Close any symbols whose opening brace depth has now been exited.
+        while !stack.is_empty() {
+            let last_idx = stack.len() - 1
+            if depth <= stack[last_idx].open_depth {
+                let sym_idx = stack[last_idx].sym_idx
+                symbols[sym_idx].end_line = line_no
+                stack.truncate(last_idx)
+            } else {
+                break
+            }
+        }
+    }
+
+    // Close any unclosed symbols at EOF.
+    while !stack.is_empty() {
+        let last_idx = stack.len() - 1
+        let sym_idx = stack[last_idx].sym_idx
+        symbols[sym_idx].end_line = line_no
+        stack.truncate(last_idx)
+    }
+
+    ScanResult { symbols, edges }
+}
+
+priv fn current_ts_sym(stack: [TsOpenSym]) -> str {
+    if stack.is_empty() {
+        "<module>"
+    } else {
+        stack[stack.len() - 1].name.clone()
+    }
+}
+
+priv fn find_substr_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn parse_ts_decl(
+    code: str,
+    depth: i64,
+    stack: [TsOpenSym],
+) -> Option<(str, str, bool, str)> {
+    let exported = false
+    let rest = code.clone()
+    if starts_with_kw(rest, "export") {
+        exported = true
+        rest = rest[6..rest.len()].trim()
+        if starts_with_kw(rest, "default") {
+            rest = rest[7..rest.len()].trim()
+        }
+    }
+    if starts_with_kw(rest, "declare") {
+        rest = rest[7..rest.len()].trim()
+    }
+    if starts_with_kw(rest, "abstract") {
+        rest = rest[8..rest.len()].trim()
+    }
+    if starts_with_kw(rest, "async") {
+        rest = rest[5..rest.len()].trim()
+    }
+
+    // Only parse top-level declarations or direct class methods.
+    if depth == 0 {
+        if starts_with_kw(rest, "function") {
+            let p = skip_ws(rest, 8)
+            if p < rest.len() && rest.byte(p) == '*' { p = skip_ws(rest, p + 1) }
+            let (name, _) = read_ident(rest, p)
+            if !name.is_empty() {
+                return .Some((name, "function", exported, clean_signature(code)))
+            }
+        }
+        if starts_with_kw(rest, "class") {
+            let (name, _) = read_ident(rest, skip_ws(rest, 5))
+            if !name.is_empty() {
+                return .Some((name, "class", exported, clean_signature(code)))
+            }
+        }
+        if starts_with_kw(rest, "interface") {
+            let (name, _) = read_ident(rest, skip_ws(rest, 9))
+            if !name.is_empty() {
+                return .Some((name, "interface", exported, clean_signature(code)))
+            }
+        }
+        if starts_with_kw(rest, "type") {
+            let (name, _) = read_ident(rest, skip_ws(rest, 4))
+            if !name.is_empty() {
+                return .Some((name, "type", exported, clean_signature(code)))
+            }
+        }
+        if starts_with_kw(rest, "const") {
+            let sub = rest[5..rest.len()].trim()
+            if starts_with_kw(sub, "enum") {
+                let (name, _) = read_ident(sub, skip_ws(sub, 4))
+                if !name.is_empty() {
+                    return .Some((name, "enum", exported, clean_signature(code)))
+                }
+            }
+            let (name, end_pos) = read_ident(rest, skip_ws(rest, 5))
+            if !name.is_empty() {
+                let is_fn = code.contains("=>") || code.contains("function(") || code.contains("function ")
+                if exported || is_fn {
+                    let kind = if is_fn { "function" } else { "const" }
+                    let _ = end_pos
+                    return .Some((name, kind, exported, clean_signature(code)))
+                }
+            }
+        }
+        if starts_with_kw(rest, "enum") {
+            let (name, _) = read_ident(rest, skip_ws(rest, 4))
+            if !name.is_empty() {
+                return .Some((name, "enum", exported, clean_signature(code)))
+            }
+        }
+        return .None
+    }
+
+    // Class method heuristic: inside a top-level class (`stack.len() == 1` and `depth == 1`).
+    if depth == 1 && stack.len() == 1 {
+        let m = rest.clone()
+        let is_pub = true
+        if starts_with_kw(m, "public") {
+            m = m[6..m.len()].trim()
+        } else if starts_with_kw(m, "private") || starts_with_kw(m, "protected") {
+            is_pub = false
+            let kw_len: u64 = if starts_with_kw(m, "private") { 7 } else { 9 }
+            m = m[kw_len..m.len()].trim()
+        }
+        if starts_with_kw(m, "static") { m = m[6..m.len()].trim() }
+        if starts_with_kw(m, "async") { m = m[5..m.len()].trim() }
+        if starts_with_kw(m, "get") || starts_with_kw(m, "set") {
+            m = m[3..m.len()].trim()
+        }
+        let (mname, end_pos) = read_ident(m, 0)
+        if !mname.is_empty() && !is_ignored_call(mname) && mname != "constructor" {
+            let after = skip_ws(m, end_pos)
+            if after < m.len() && (m.byte(after) == '(' || m.byte(after) == '<') && code.contains("{") {
+                return .Some((mname, "method", is_pub, clean_signature(code)))
+            }
+        }
+    }
+    .None
+}

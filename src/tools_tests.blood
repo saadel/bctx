@@ -1,0 +1,87 @@
+namespace bctx
+
+priv fn setup_sample_repo() needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+    std.sys.Fs.create_dir("/repo")?
+    std.sys.Fs.create_dir("/repo/src")?
+    std.sys.Fs.create_dir("/repo/tests")?
+    std.sys.write_text(
+        "/repo/src/types.ts",
+        "export interface User {\n  id: string;\n  name: string;\n}\n",
+    )?
+    std.sys.write_text(
+        "/repo/src/auth.ts",
+        "import { User } from \"./types\";\nexport function verifyToken(tok: string): User {\n  return { id: tok, name: \"alice\" };\n}\n",
+    )?
+    std.sys.write_text(
+        "/repo/src/api.ts",
+        "import { verifyToken } from \"./auth\";\nexport function handleLogin(tok: string): void {\n  verifyToken(tok);\n}\n",
+    )?
+    std.sys.write_text(
+        "/repo/src/worker.ts",
+        "import { handleLogin } from \"./api\";\nexport function runJob(): void {\n  handleLogin(\"x\");\n}\n",
+    )?
+    std.sys.write_text(
+        "/repo/tests/auth.test.ts",
+        "import { verifyToken } from \"../src/auth\";\nexport function testVerify(): void {\n  verifyToken(\"ok\");\n}\n",
+    )?
+    let _ = index_repo("/repo")?
+}
+
+test "repo_map ranks high-centrality files first and respects max_tokens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup_sample_repo()?
+        let full = repo_map(2000)?
+        assert full.files_total == 5
+        assert full.text.contains("src/auth.ts")
+        assert full.text.contains("verifyToken")
+
+        // Strict tiny budget must stay within max_tokens * 4 chars.
+        let tight = repo_map(25)?
+        assert tight.text.len() <= 100
+        assert tight.truncated
+    }
+}
+
+test "context_slice packs definition, callers, callees, and referenced types within budget" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup_sample_repo()?
+        let slice = context_slice("/repo", "verifyToken", 800)?
+        assert slice.found
+        assert slice.symbol == "verifyToken"
+        assert slice.file_path == "src/auth.ts"
+        assert slice.referenced_types.contains("User")
+        assert slice.text.contains("export function verifyToken")
+        assert slice.callers.len() >= 1
+        assert slice.text.len() <= 3200
+
+        // Tight token budget still respects limit.
+        let tight = context_slice("/repo", "verifyToken", 20)?
+        assert tight.text.len() <= 80
+    }
+}
+
+test "impact_radius traverses downstream files, symbols, and test files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup_sample_repo()?
+        let impact = impact_radius("verifyToken")?
+        assert impact.downstream_files.contains("src/api.ts")
+        assert impact.downstream_files.contains("src/worker.ts")
+        assert impact.test_files.contains("tests/auth.test.ts")
+        assert impact.hops_traversed >= 2
+    }
+}
+
+test "fast_search ranks exact symbol match first and boosts by reference count" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        setup_sample_repo()?
+        let res = fast_search("verifyToken", 5)?
+        assert res.hits.len() >= 1
+        assert res.hits[0].name == "verifyToken"
+        assert res.hits[0].ref_count >= 2
+
+        // Partial/camelCase query finds handleLogin.
+        let partial = fast_search("login", 5)?
+        assert partial.hits.len() >= 1
+        assert partial.hits[0].name == "handleLogin"
+    }
+}

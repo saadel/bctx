@@ -1,0 +1,110 @@
+namespace bctx
+
+test "db schema, upsert, replace, FTS5 match, and delete" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let fid = upsert_file("src/app.ts", "ts", 120, 1000, "abcdef0123456789", false)?
+        assert fid > 0
+
+        let syms: Vec<NewSymbol> = [
+            NewSymbol {
+                name: "parseConfig",
+                kind: "function",
+                signature: "export function parseConfig(raw: string): Config",
+                start_line: 1,
+                end_line: 12,
+                exported: true,
+                doc: "Parse raw config JSON",
+            },
+            NewSymbol {
+                name: "Config",
+                kind: "interface",
+                signature: "export interface Config",
+                start_line: 14,
+                end_line: 20,
+                exported: true,
+                doc: "",
+            },
+        ]
+        let edges: Vec<NewEdge> = [
+            NewEdge {
+                src_symbol: "parseConfig",
+                dst_name: "Config",
+                edge_kind: "type_ref",
+                line: 1,
+            },
+        ]
+        replace_file_index(fid, "src/app.ts", syms, edges)?
+
+        let counts = get_counts()?
+        assert counts.files == 1
+        assert counts.symbols == 2
+        assert counts.edges == 1
+
+        let fts_hits = fts_match_symbols("parseConfig", 10)?
+        assert fts_hits.len() == 1
+        assert fts_hits[0].name == "parseConfig"
+
+        let incoming = list_incoming_edges("Config")?
+        assert incoming.len() == 1
+        assert incoming[0].src_symbol == "parseConfig"
+        assert incoming[0].src_path == "src/app.ts"
+
+        // Re-indexing replaces symbols cleanly and keeps FTS5 in sync.
+        let syms2: Vec<NewSymbol> = [
+            NewSymbol {
+                name: "loadConfig",
+                kind: "function",
+                signature: "export function loadConfig(path: string): Config",
+                start_line: 1,
+                end_line: 8,
+                exported: true,
+                doc: "",
+            },
+        ]
+        replace_file_index(fid, "src/app.ts", syms2, [])?
+        let counts2 = get_counts()?
+        assert counts2.symbols == 1
+        assert counts2.edges == 0
+        assert fts_match_symbols("parseConfig", 10)?.len() == 0
+        assert fts_match_symbols("loadConfig", 10)?.len() == 1
+
+        // Delete removes file, symbols, edges, and FTS5 entries.
+        delete_file(fid)?
+        let counts3 = get_counts()?
+        assert counts3.files == 0
+        assert counts3.symbols == 0
+        assert fts_match_symbols("loadConfig", 10)?.len() == 0
+    }
+}
+
+test "db works on MemFs via sql.sqlite.Open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir("/.bctx")?
+        provide { sql.sqlite.Open("/.bctx/index.db", .{}) } {
+            init_schema()?
+            let fid = upsert_file("lib.blood", "blood", 42, 100, "000000000000002a", false)?
+            replace_file_index(
+                fid,
+                "lib.blood",
+                [NewSymbol {
+                    name: "hello",
+                    kind: "fn",
+                    signature: "pub fn hello() -> str",
+                    start_line: 1,
+                    end_line: 3,
+                    exported: true,
+                    doc: "",
+                }],
+                [],
+            )?
+            assert get_counts()?.symbols == 1
+        }
+        // Re-open persisted index on the same MemFs.
+        provide { sql.sqlite.Open("/.bctx/index.db", .{}) } {
+            let hits = find_symbols_exact("hello")?
+            assert hits.len() == 1
+            assert hits[0].file_path == "lib.blood"
+        }
+    }
+}

@@ -1,0 +1,441 @@
+/// Embedded SQLite index storage for `bctx` (`.bctx/index.db`).
+///
+/// Uses Blood's pure `sql` / `sql.sqlite` layers (`bsqlite` under the hood) with
+/// zero FFI and an external-content FTS5 virtual table (`fts_symbols`) kept in
+/// sync via SQLite triggers.
+namespace bctx
+
+@derive(sql.Row, Eq, Show)
+pub struct FileRow {
+    pub id: i64,
+    pub path: str,
+    pub lang: str,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub content_hash: str,
+    pub is_test: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct SymbolRow {
+    pub id: i64,
+    pub file_id: i64,
+    pub file_path: str,
+    pub name: str,
+    pub kind: str,
+    pub signature: str,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub exported: i64,
+    pub doc: str,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct EdgeRow {
+    pub id: i64,
+    pub src_file_id: i64,
+    pub src_symbol: str,
+    pub dst_name: str,
+    pub edge_kind: str,
+    pub line: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct CountRow {
+    pub cnt: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct IdRow {
+    pub id: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct RefCountRow {
+    pub dst_name: str,
+    pub cnt: i64,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct FileEdgeRow {
+    pub src_path: str,
+    pub src_symbol: str,
+    pub dst_name: str,
+    pub edge_kind: str,
+    pub is_test: i64,
+}
+
+@derive(Eq, Show)
+pub struct NewSymbol {
+    pub name: str,
+    pub kind: str,
+    pub signature: str,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub exported: bool,
+    pub doc: str,
+}
+
+@derive(Eq, Show)
+pub struct NewEdge {
+    pub src_symbol: str,
+    pub dst_name: str,
+    pub edge_kind: str,
+    pub line: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DbCounts {
+    pub files: i64,
+    pub symbols: i64,
+    pub edges: i64,
+}
+
+/// Initialize the `bctx` SQLite schema, indexes, FTS5 table, and triggers.
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            lang TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            is_test INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS symbols (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_id INTEGER NOT NULL,
+            file_path TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            exported INTEGER NOT NULL DEFAULT 0,
+            doc TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
+        CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+        CREATE TABLE IF NOT EXISTS edges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            src_file_id INTEGER NOT NULL,
+            src_symbol TEXT NOT NULL,
+            dst_name TEXT NOT NULL,
+            edge_kind TEXT NOT NULL,
+            line INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (src_file_id) REFERENCES files(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_edges_src_file ON edges(src_file_id);
+        CREATE INDEX IF NOT EXISTS idx_edges_src_sym ON edges(src_symbol);
+        CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_name);
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts_symbols USING fts5(
+            name,
+            signature,
+            file_path,
+            content='symbols',
+            content_rowid='id'
+        );
+        CREATE TRIGGER IF NOT EXISTS symbols_ai AFTER INSERT ON symbols BEGIN
+            INSERT INTO fts_symbols(rowid, name, signature, file_path)
+            VALUES (new.id, new.name, new.signature, new.file_path);
+        END;
+        CREATE TRIGGER IF NOT EXISTS symbols_ad AFTER DELETE ON symbols BEGIN
+            INSERT INTO fts_symbols(fts_symbols, rowid, name, signature, file_path)
+            VALUES ('delete', old.id, old.name, old.signature, old.file_path);
+        END;
+        CREATE TRIGGER IF NOT EXISTS symbols_au AFTER UPDATE ON symbols BEGIN
+            INSERT INTO fts_symbols(fts_symbols, rowid, name, signature, file_path)
+            VALUES ('delete', old.id, old.name, old.signature, old.file_path);
+            INSERT INTO fts_symbols(rowid, name, signature, file_path)
+            VALUES (new.id, new.name, new.signature, new.file_path);
+        END;
+    """)?
+}
+
+/// Run a parameterized write statement in `Auto` scope and return affected rows.
+pub fn db_exec(stmt: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.Auto, .Exec, stmt, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+/// Run a parameterized write statement inside an explicit transaction.
+pub fn db_tx_exec(tx_id: u64, stmt: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.In(tx_id), .Exec, stmt, params, 0u64)? {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+/// Look up a single indexed file row by repository-relative path.
+pub fn get_file_by_path(path: str) -> Option<FileRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<FileRow>(
+        "SELECT id, path, lang, size, mtime_ns, content_hash, is_test FROM files WHERE path = ?",
+        [sql.text(path)],
+    )?
+}
+
+/// Load all indexed file rows ordered by path.
+pub fn list_files() -> Vec<FileRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FileRow>(
+        "SELECT id, path, lang, size, mtime_ns, content_hash, is_test FROM files ORDER BY path",
+        [],
+    )?
+}
+
+/// Insert or update a file record and return its `id`.
+pub fn upsert_file(
+    path: str,
+    lang: str,
+    size: i64,
+    mtime_ns: i64,
+    content_hash: str,
+    is_test: bool,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let test_flag: i64 = if is_test { 1 } else { 0 }
+    let existing = get_file_by_path(path)?
+    match existing {
+        .Some(row) => {
+            let _ = db_exec(
+                "UPDATE files SET lang = ?, size = ?, mtime_ns = ?, content_hash = ?, is_test = ? WHERE id = ?",
+                [sql.text(lang), sql.int(size), sql.int(mtime_ns), sql.text(content_hash), sql.int(test_flag), sql.int(row.id)],
+            )?
+            row.id
+        }
+        .None => {
+            let _ = db_exec(
+                "INSERT INTO files(path, lang, size, mtime_ns, content_hash, is_test) VALUES(?, ?, ?, ?, ?, ?)",
+                [sql.text(path), sql.text(lang), sql.int(size), sql.int(mtime_ns), sql.text(content_hash), sql.int(test_flag)],
+            )?
+            let created = sql.query_one<IdRow>(
+                "SELECT id FROM files WHERE path = ?",
+                [sql.text(path)],
+            )?
+            created.id
+        }
+    }
+}
+
+/// Update only `mtime_ns` and `size` for a file whose content hash did not change.
+pub fn touch_file_meta(file_id: i64, size: i64, mtime_ns: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = db_exec(
+        "UPDATE files SET size = ?, mtime_ns = ? WHERE id = ?",
+        [sql.int(size), sql.int(mtime_ns), sql.int(file_id)],
+    )?
+}
+
+/// Delete a file and all of its symbols, edges, and FTS5 entries.
+pub fn delete_file(file_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = db_exec("DELETE FROM edges WHERE src_file_id = ?", [sql.int(file_id)])?
+    let _ = db_exec("DELETE FROM symbols WHERE file_id = ?", [sql.int(file_id)])?
+    let _ = db_exec("DELETE FROM files WHERE id = ?", [sql.int(file_id)])?
+}
+
+/// Insert or update a file record inside an explicit transaction and return its `id`.
+pub fn upsert_file_tx(
+    tx_id: u64,
+    path: str,
+    lang: str,
+    size: i64,
+    mtime_ns: i64,
+    content_hash: str,
+    is_test: bool,
+    existing_id: Option<i64>,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let test_flag: i64 = if is_test { 1 } else { 0 }
+    match existing_id {
+        .Some(id) => {
+            let _ = db_tx_exec(
+                tx_id,
+                "UPDATE files SET lang = ?, size = ?, mtime_ns = ?, content_hash = ?, is_test = ? WHERE id = ?",
+                [sql.text(lang), sql.int(size), sql.int(mtime_ns), sql.text(content_hash), sql.int(test_flag), sql.int(id)],
+            )?
+            id
+        }
+        .None => {
+            let _ = db_tx_exec(
+                tx_id,
+                "INSERT INTO files(path, lang, size, mtime_ns, content_hash, is_test) VALUES(?, ?, ?, ?, ?, ?)",
+                [sql.text(path), sql.text(lang), sql.int(size), sql.int(mtime_ns), sql.text(content_hash), sql.int(test_flag)],
+            )?
+            let created = match sql.Db.run(
+                .In(tx_id),
+                .Query,
+                "SELECT id FROM files WHERE path = ?",
+                [sql.text(path)],
+                0u64,
+            )? {
+                sql.BatchOut.Rows { rows } => rows,
+                sql.BatchOut.Exec { .. } => fail sql.Error.Internal,
+            }
+            if created.items.is_empty() || created.items[0].vals.is_empty() { fail sql.Error.NotFound }
+            created.items[0].vals[0].as_i64() ?? fail sql.Error.Decode
+        }
+    }
+}
+
+/// Replace all symbols and edges for a file inside an explicit transaction.
+pub fn replace_file_index_tx(
+    tx_id: u64,
+    file_id: i64,
+    file_path: str,
+    symbols: [NewSymbol],
+    edges: [NewEdge],
+    had_existing: bool,
+) needs { sql.Db } fails { sql.Error } {
+    if had_existing {
+        let _ = db_tx_exec(tx_id, "DELETE FROM edges WHERE src_file_id = ?", [sql.int(file_id)])?
+        let _ = db_tx_exec(tx_id, "DELETE FROM symbols WHERE file_id = ?", [sql.int(file_id)])?
+    }
+    for sym in symbols {
+        let exp: i64 = if sym.exported { 1 } else { 0 }
+        let _ = db_tx_exec(
+            tx_id,
+            "INSERT INTO symbols(file_id, file_path, name, kind, signature, start_line, end_line, exported, doc) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.int(file_id),
+                sql.text(file_path),
+                sql.text(sym.name),
+                sql.text(sym.kind),
+                sql.text(sym.signature),
+                sql.int(sym.start_line),
+                sql.int(sym.end_line),
+                sql.int(exp),
+                sql.text(sym.doc),
+            ],
+        )?
+    }
+    for edge in edges {
+        let _ = db_tx_exec(
+            tx_id,
+            "INSERT INTO edges(src_file_id, src_symbol, dst_name, edge_kind, line) VALUES(?, ?, ?, ?, ?)",
+            [
+                sql.int(file_id),
+                sql.text(edge.src_symbol),
+                sql.text(edge.dst_name),
+                sql.text(edge.edge_kind),
+                sql.int(edge.line),
+            ],
+        )?
+    }
+}
+
+/// Replace all symbols and edges for a file atomically inside a transaction.
+pub fn replace_file_index(
+    file_id: i64,
+    file_path: str,
+    symbols: [NewSymbol],
+    edges: [NewEdge],
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write() { mut tx =>
+        replace_file_index_tx(tx.id(), file_id, file_path, symbols, edges, true)?
+    }?
+}
+
+/// Return aggregate row counts for the index.
+pub fn get_counts() -> DbCounts needs { sql.Db } fails { sql.Error } {
+    let f = sql.query_one<CountRow>("SELECT COUNT(*) AS cnt FROM files", [])?
+    let s = sql.query_one<CountRow>("SELECT COUNT(*) AS cnt FROM symbols", [])?
+    let e = sql.query_one<CountRow>("SELECT COUNT(*) AS cnt FROM edges", [])?
+    DbCounts { files: f.cnt, symbols: s.cnt, edges: e.cnt }
+}
+
+/// Load all symbols in the index ordered by file path and start line.
+pub fn list_all_symbols() -> Vec<SymbolRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SymbolRow>(
+        "SELECT id, file_id, file_path, name, kind, signature, start_line, end_line, exported, doc FROM symbols ORDER BY file_path, start_line",
+        [],
+    )?
+}
+
+/// Load exported symbols in the index ordered by file path and start line.
+pub fn list_exported_symbols() -> Vec<SymbolRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SymbolRow>(
+        "SELECT id, file_id, file_path, name, kind, signature, start_line, end_line, exported, doc FROM symbols WHERE exported = 1 ORDER BY file_path, start_line",
+        [],
+    )?
+}
+
+/// Find symbols matching an exact name.
+pub fn find_symbols_exact(name: str) -> Vec<SymbolRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SymbolRow>(
+        "SELECT id, file_id, file_path, name, kind, signature, start_line, end_line, exported, doc FROM symbols WHERE name = ? ORDER BY exported DESC, file_path, start_line",
+        [sql.text(name)],
+    )?
+}
+
+/// Find symbols belonging to a given file path.
+pub fn list_symbols_for_file(file_path: str) -> Vec<SymbolRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SymbolRow>(
+        "SELECT id, file_id, file_path, name, kind, signature, start_line, end_line, exported, doc FROM symbols WHERE file_path = ? ORDER BY start_line",
+        [sql.text(file_path)],
+    )?
+}
+
+/// Find symbols whose name, signature, or path matches a SQL `LIKE` pattern.
+pub fn list_symbols_like(like_pat: str, limit: i64) -> Vec<SymbolRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SymbolRow>(
+        "SELECT id, file_id, file_path, name, kind, signature, start_line, end_line, exported, doc FROM symbols WHERE name LIKE ? OR file_path LIKE ? ORDER BY exported DESC LIMIT ?",
+        [sql.text(like_pat), sql.text(like_pat), sql.int(limit)],
+    )?
+}
+
+/// Count incoming references for a single symbol name.
+pub fn count_refs_for(target_name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<CountRow>(
+        "SELECT COUNT(*) AS cnt FROM edges WHERE dst_name = ?",
+        [sql.text(target_name)],
+    )?
+    row.cnt
+}
+
+/// Query candidate symbols via the FTS5 virtual table (`fts_symbols MATCH ?`).
+pub fn fts_match_symbols(match_query: str, limit: i64) -> Vec<SymbolRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SymbolRow>(
+        "SELECT s.id, s.file_id, s.file_path, s.name, s.kind, s.signature, s.start_line, s.end_line, s.exported, s.doc FROM fts_symbols f JOIN symbols s ON s.id = f.rowid WHERE fts_symbols MATCH ? LIMIT ?",
+        [sql.text(match_query), sql.int(limit)],
+    )?
+}
+
+/// Load all edges in the index.
+pub fn list_all_edges() -> Vec<EdgeRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<EdgeRow>(
+        "SELECT id, src_file_id, src_symbol, dst_name, edge_kind, line FROM edges ORDER BY id",
+        [],
+    )?
+}
+
+/// Load incoming edges targeting a symbol or import name, joined with source file info.
+pub fn list_incoming_edges(target_name: str) -> Vec<FileEdgeRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FileEdgeRow>(
+        "SELECT f.path AS src_path, e.src_symbol, e.dst_name, e.edge_kind, f.is_test FROM edges e JOIN files f ON f.id = e.src_file_id WHERE e.dst_name = ? ORDER BY f.path, e.src_symbol",
+        [sql.text(target_name)],
+    )?
+}
+
+/// Load outgoing edges originating from a given source symbol name within a file.
+pub fn list_outgoing_edges(file_id: i64, src_symbol: str) -> Vec<EdgeRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<EdgeRow>(
+        "SELECT id, src_file_id, src_symbol, dst_name, edge_kind, line FROM edges WHERE src_file_id = ? AND src_symbol = ? ORDER BY line",
+        [sql.int(file_id), sql.text(src_symbol)],
+    )?
+}
+
+/// Count incoming references per destination symbol name.
+pub fn list_ref_counts() -> Vec<RefCountRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<RefCountRow>(
+        "SELECT dst_name, COUNT(*) AS cnt FROM edges GROUP BY dst_name",
+        [],
+    )?
+}
+
+/// Load all edges joined with source file path and test flag.
+pub fn list_all_file_edges() -> Vec<FileEdgeRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<FileEdgeRow>(
+        "SELECT f.path AS src_path, e.src_symbol, e.dst_name, e.edge_kind, f.is_test FROM edges e JOIN files f ON f.id = e.src_file_id ORDER BY f.path, e.src_symbol",
+        [],
+    )?
+}

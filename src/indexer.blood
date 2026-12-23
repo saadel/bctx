@@ -1,0 +1,153 @@
+/// Incremental repository indexer tying together walker, scanners, and SQLite.
+namespace bctx
+
+@derive(Copy, Eq, Show)
+pub struct IndexStats {
+    pub files_seen: u64,
+    pub files_indexed: u64,
+    pub files_unchanged: u64,
+    pub files_removed: u64,
+    pub symbols_total: i64,
+    pub edges_total: i64,
+}
+
+priv struct PendingIndexFile {
+    priv rel_path: str,
+    priv lang: str,
+    priv size_i: i64,
+    priv mtime_ns: i64,
+    priv hash_hex: str,
+    priv is_test: bool,
+    priv existing_id: Option<i64>,
+    priv scanned: ScanResult,
+}
+
+priv struct PendingTouch {
+    priv file_id: i64,
+    priv size_i: i64,
+    priv mtime_ns: i64,
+}
+
+/// Incrementally index `root` into the currently provided `sql.Db`.
+///
+/// Uses `mtime_ns + size` as the fast path to skip unchanged files, falling back
+/// to FNV-1a 64-bit content hashing when metadata changes. Commits all file
+/// updates, symbol/edge replacements, and removals in a single SQLite write
+/// transaction for dramatically faster cold and bulk re-indexing.
+pub fn index_repo(root: str) -> IndexStats needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+    init_schema()?
+
+    let walked = walk_repo(root)?
+    let existing_rows = list_files()?
+    let existing_map: Map<str, FileRow> = Map.new()
+    for row in move existing_rows {
+        let k = row.path.clone()
+        existing_map.insert(move k, move row)
+    }
+
+    let seen_paths: Set<str> = Set.new()
+    let pending: Vec<PendingIndexFile> = []
+    let touches: Vec<PendingTouch> = []
+    let files_unchanged: u64 = 0
+
+    for wf in walked {
+        seen_paths.insert(wf.rel_path.clone())
+        let size_i = wf.size.to_i64()
+
+        // Fast path: unchanged mtime + size -> skip reading file contents completely.
+        let prev_id: Option<i64> = .None
+        if existing_map.get_view(wf.rel_path) is .Some(prev) {
+            prev_id = .Some(prev.id)
+            if prev.size == size_i && prev.mtime_ns == wf.mtime_ns && prev.lang == wf.lang {
+                files_unchanged += 1
+                continue
+            }
+        }
+
+        let raw_bytes = try { std.sys.Fs.read(wf.abs_path)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if is_binary_bytes(raw_bytes) {
+            continue
+        }
+        let hash_hex = hash_bytes_hex(raw_bytes)
+
+        // Secondary check: metadata changed (e.g. touch/checkout) but content hash matches.
+        if existing_map.get_view(wf.rel_path) is .Some(prev) {
+            if prev.content_hash == hash_hex && prev.lang == wf.lang {
+                touches.push(PendingTouch { file_id: prev.id, size_i, mtime_ns: wf.mtime_ns })
+                files_unchanged += 1
+                continue
+            }
+        }
+
+        let text = try { std.text.from_utf8(raw_bytes)? } catch {
+            std.Malformed { .. } => continue,
+        }
+        let scanned = scan_file(wf.lang, text)
+        pending.push(PendingIndexFile {
+            rel_path: wf.rel_path.clone(),
+            lang: wf.lang.clone(),
+            size_i,
+            mtime_ns: wf.mtime_ns,
+            hash_hex,
+            is_test: wf.is_test,
+            existing_id: prev_id,
+            scanned,
+        })
+    }
+
+    // Determine stale files deleted from disk.
+    let remove_ids: Vec<i64> = []
+    for entry in existing_map.values_view() {
+        if !seen_paths.contains(entry.path) {
+            remove_ids.push(entry.id)
+        }
+    }
+
+    let files_indexed = pending.len()
+    let files_removed = remove_ids.len()
+
+    // Single write transaction for all touches, updates, and removals.
+    if !pending.is_empty() || !touches.is_empty() || !remove_ids.is_empty() {
+        let _ = sql.tx_write() { mut tx =>
+            let tid = tx.id()
+            for t in touches {
+                let _ = db_tx_exec(
+                    tid,
+                    "UPDATE files SET size = ?, mtime_ns = ? WHERE id = ?",
+                    [sql.int(t.size_i), sql.int(t.mtime_ns), sql.int(t.file_id)],
+                )?
+            }
+            for item in move pending {
+                let had_existing = item.existing_id.is_some()
+                let fid = upsert_file_tx(
+                    tid,
+                    item.rel_path,
+                    item.lang,
+                    item.size_i,
+                    item.mtime_ns,
+                    item.hash_hex,
+                    item.is_test,
+                    item.existing_id,
+                )?
+                replace_file_index_tx(tid, fid, item.rel_path, item.scanned.symbols, item.scanned.edges, had_existing)?
+            }
+            for rid in remove_ids {
+                let _ = db_tx_exec(tid, "DELETE FROM edges WHERE src_file_id = ?", [sql.int(rid)])?
+                let _ = db_tx_exec(tid, "DELETE FROM symbols WHERE file_id = ?", [sql.int(rid)])?
+                let _ = db_tx_exec(tid, "DELETE FROM files WHERE id = ?", [sql.int(rid)])?
+            }
+        }?
+    }
+
+    let counts = get_counts()?
+    IndexStats {
+        files_seen: walked.len(),
+        files_indexed,
+        files_unchanged,
+        files_removed,
+        symbols_total: counts.symbols,
+        edges_total: counts.edges,
+    }
+}

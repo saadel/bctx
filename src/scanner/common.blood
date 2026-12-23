@@ -1,0 +1,394 @@
+/// Shared types and lexical helpers for hand-written structural scanners.
+namespace bctx
+
+@derive(Eq, Show)
+pub struct ScanResult {
+    pub symbols: Vec<NewSymbol>,
+    pub edges: Vec<NewEdge>,
+}
+
+/// Dispatch source scanning based on language tag (`"ts"`, `"js"`, `"py"`, `"blood"`).
+pub fn scan_file(lang: str, source: str) -> ScanResult {
+    if lang == "ts" || lang == "js" {
+        scan_ts_js(source)
+    } else if lang == "py" {
+        scan_python(source)
+    } else if lang == "blood" {
+        scan_blood(source)
+    } else {
+        ScanResult { symbols: [], edges: [] }
+    }
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+pub fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Read an identifier starting at `pos` and return `(ident, end_pos)`.
+pub fn read_ident(s: str, pos: u64) -> (str, u64) {
+    let i = pos
+    while i < s.len() && is_ident_char(s.byte(i)) {
+        i += 1
+    }
+    if i == pos {
+        ("", pos)
+    } else {
+        (s[pos..i].clone(), i)
+    }
+}
+
+/// Skip ASCII spaces and tabs starting at `pos`.
+pub fn skip_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+/// Count leading indentation (spaces = 1, tab = 4).
+pub fn count_indent(line: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' {
+            n += 1
+        } else if b == '\t' {
+            n += 4
+        } else {
+            break
+        }
+        i += 1
+    }
+    n
+}
+
+/// Strip a line comment starting with `prefix` (e.g. `"//"` or `"#"`),
+/// ignoring occurrences inside `'...'` or `"..."` string literals.
+pub fn strip_line_comment(line: str, prefix: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    let escaped = false
+    let i: u64 = 0
+    let plen = prefix.len()
+    while i < line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if (in_sq || in_dq) && b == '\\' {
+            escaped = true
+            i += 1
+            continue
+        }
+        if !in_dq && b == '\'' {
+            in_sq = !in_sq
+            i += 1
+            continue
+        }
+        if !in_sq && b == '"' {
+            in_dq = !in_dq
+            i += 1
+            continue
+        }
+        if !in_sq && !in_dq && plen > 0 && i + plen <= line.len() {
+            let matched = true
+            for k in 0..plen {
+                if line.byte(i + k) != prefix.byte(k) {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                return line[0..i].clone()
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+/// Count net `{` minus `}` braces on a code line, ignoring string literals and
+/// line comments.
+pub fn brace_delta(line: str, comment_prefix: str) -> i64 {
+    let code = strip_line_comment(line, comment_prefix)
+    let in_sq = false
+    let in_dq = false
+    let in_bt = false
+    let escaped = false
+    let delta: i64 = 0
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if (in_sq || in_dq || in_bt) && b == '\\' {
+            escaped = true
+            i += 1
+            continue
+        }
+        if !in_dq && !in_bt && b == '\'' {
+            in_sq = !in_sq
+        } else if !in_sq && !in_bt && b == '"' {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq && b == '`' {
+            in_bt = !in_bt
+        } else if !in_sq && !in_dq && !in_bt {
+            if b == '{' {
+                delta += 1
+            } else if b == '}' {
+                delta -= 1
+            }
+        }
+        i += 1
+    }
+    delta
+}
+
+/// Compact a raw declaration header into a single clean signature line.
+pub fn clean_signature(raw: str) -> str {
+    let s = raw.trim()
+    if s.ends_with("{") {
+        s = s[0..(s.len() - 1)].trim()
+    }
+    if s.ends_with(":") {
+        s = s[0..(s.len() - 1)].trim()
+    }
+    if s.ends_with(";") {
+        s = s[0..(s.len() - 1)].trim()
+    }
+    if s.len() > 140 {
+        let cut = s.floor_char_boundary(137)
+        "${s[0..cut]}..."
+    } else {
+        s
+    }
+}
+
+/// Join a multi-line declaration signature (starting at `start_idx`) when its
+/// parentheses are still open (e.g. `pub fn foo(\n  a: T,\n) -> U {`).
+pub fn join_multiline_sig(lines: [str], start_idx: u64, comment_prefix: str) -> str {
+    let first = strip_line_comment(lines[start_idx].trim(), comment_prefix).trim()
+    let open_p: i64 = 0
+    for i in 0..first.len() {
+        let b = first.byte(i)
+        if b == '(' { open_p += 1 }
+        else if b == ')' { open_p -= 1 }
+    }
+    if open_p <= 0 {
+        return clean_signature(first)
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(first)
+    let idx = start_idx + 1
+    let joined: u64 = 0
+    while idx < lines.len() && open_p > 0 && joined < 12 {
+        let part = strip_line_comment(lines[idx].trim(), comment_prefix).trim()
+        if !part.is_empty() {
+            if buf.len() > 0 && buf.view_of()[buf.len() - 1] != '(' && !part.starts_with(")") {
+                buf.push_byte(' ')
+            }
+            buf.push_str(part)
+            for i in 0..part.len() {
+                let b = part.byte(i)
+                if b == '(' { open_p += 1 }
+                else if b == ')' { open_p -= 1 }
+            }
+        }
+        idx += 1
+        joined += 1
+    }
+    let full = try { buf.to_str()? } catch { _ => first }
+    clean_signature(full)
+}
+
+/// Check if an identifier starts with uppercase and has at least one lowercase char.
+pub fn is_pascal_ident(name: str) -> bool {
+    if name.len() < 2 { return false }
+    let first = name.byte(0)
+    if !(first >= 'A' && first <= 'Z') { return false }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Filter out control-flow keywords and common builtin names from call edges.
+pub fn is_ignored_call(name: str) -> bool {
+    name.len() < 2
+        || name == "if" || name == "else" || name == "for" || name == "while"
+        || name == "loop" || name == "match" || name == "switch" || name == "case"
+        || name == "return" || name == "throw" || name == "catch" || name == "try"
+        || name == "typeof" || name == "instanceof" || name == "await" || name == "async"
+        || name == "function" || name == "class" || name == "new" || name == "super"
+        || name == "import" || name == "export" || name == "from" || name == "require"
+        || name == "def" || name == "elif" || name == "except" || name == "with"
+        || name == "lambda" || name == "yield" || name == "assert" || name == "print"
+        || name == "len" || name == "range" || name == "str" || name == "int"
+        || name == "float" || name == "bool" || name == "list" || name == "dict"
+        || name == "set" || name == "tuple" || name == "isinstance" || name == "enumerate"
+        || name == "fn" || name == "let" || name == "pub" || name == "priv"
+        || name == "provide" || name == "needs" || name == "fails" || name == "requires"
+        || name == "ensures" || name == "Some" || name == "None" || name == "Ok"
+        || name == "Err" || name == "continue" || name == "break" || name == "sizeof"
+}
+
+/// Filter out common primitive/wrapper type names from `type_ref` edges.
+pub fn is_builtin_type(name: str) -> bool {
+    name == "String" || name == "Number" || name == "Boolean" || name == "Object"
+        || name == "Array" || name == "Promise" || name == "Record" || name == "Partial"
+        || name == "Required" || name == "Readonly" || name == "Pick" || name == "Omit"
+        || name == "Exclude" || name == "Extract" || name == "Map" || name == "Set"
+        || name == "Date" || name == "Error" || name == "RegExp" || name == "Symbol"
+        || name == "Option" || name == "Result" || name == "Vec" || name == "Box"
+        || name == "Bytes" || name == "Ordering" || name == "Discard" || name == "Copy"
+        || name == "Clone" || name == "Eq" || name == "Ord" || name == "Show"
+        || name == "Hash" || name == "Json" || name == "Row" || name == "Command"
+        || name == "List" || name == "Dict" || name == "Tuple" || name == "Optional"
+        || name == "Union" || name == "Any" || name == "Callable" || name == "Iterable"
+        || name == "Self" || name == "True" || name == "False"
+}
+
+/// Record a deduplicated edge in `edges`.
+pub fn push_unique_edge(
+    src_symbol: str,
+    dst_name: str,
+    edge_kind: str,
+    line_no: i64,
+    mut seen: Set<str>,
+    mut edges: Vec<NewEdge>,
+) {
+    if dst_name.is_empty() || dst_name == src_symbol {
+        return
+    }
+    let key = "${src_symbol}\x00${edge_kind}\x00${dst_name}"
+    if seen.insert(move key) {
+        edges.push(NewEdge {
+            src_symbol: src_symbol.clone(),
+            dst_name: dst_name.clone(),
+            edge_kind: edge_kind.clone(),
+            line: line_no,
+        })
+    }
+}
+
+/// Extract function/method call targets (`ident(`) from a single code line.
+pub fn extract_calls(
+    code: str,
+    src_symbol: str,
+    line_no: i64,
+    mut seen: Set<str>,
+    mut edges: Vec<NewEdge>,
+) {
+    let in_sq = false
+    let in_dq = false
+    let escaped = false
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        if escaped {
+            escaped = false
+            i += 1
+            continue
+        }
+        if (in_sq || in_dq) && b == '\\' {
+            escaped = true
+            i += 1
+            continue
+        }
+        if !in_dq && b == '\'' {
+            in_sq = !in_sq
+            i += 1
+            continue
+        }
+        if !in_sq && b == '"' {
+            in_dq = !in_dq
+            i += 1
+            continue
+        }
+        if in_sq || in_dq {
+            i += 1
+            continue
+        }
+        if is_ident_start(b) {
+            let (name, end_pos) = read_ident(code, i)
+            let after = skip_ws(code, end_pos)
+            // Skip declaration headers right before `(` (caller checks or relies on src_symbol match).
+            if after < code.len() && code.byte(after) == '(' {
+                if !is_ignored_call(name) && name != src_symbol {
+                    // Skip method declarations like `foo.bar`? Keep `bar` as call target.
+                    push_unique_edge(src_symbol, name, "call", line_no, mut seen, mut edges)
+                }
+            }
+            i = end_pos
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Extract PascalCase type references appearing in a symbol's signature line.
+pub fn extract_type_refs(
+    sig: str,
+    src_symbol: str,
+    line_no: i64,
+    mut seen: Set<str>,
+    mut edges: Vec<NewEdge>,
+) {
+    let i: u64 = 0
+    while i < sig.len() {
+        let b = sig.byte(i)
+        if is_ident_start(b) {
+            let (name, end_pos) = read_ident(sig, i)
+            if is_pascal_ident(name) && !is_builtin_type(name) && name != src_symbol {
+                push_unique_edge(src_symbol, name, "type_ref", line_no, mut seen, mut edges)
+            }
+            i = end_pos
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Extract a quoted string literal starting at the first `"` or `'` at or after `pos`.
+pub fn read_quoted(s: str, pos: u64) -> Option<str> {
+    let i = pos
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            let quote = b
+            let start = i + 1
+            let j = start
+            while j < s.len() && s.byte(j) != quote {
+                j += 1
+            }
+            if j < s.len() {
+                return .Some(s[start..j].clone())
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Check if `trimmed` starts with `kw` followed by whitespace or end-of-line.
+pub fn starts_with_kw(s: str, kw: str) -> bool {
+    if !s.starts_with(kw) { return false }
+    if s.len() == kw.len() { return true }
+    let next = s.byte(kw.len())
+    next == ' ' || next == '\t' || next == '(' || next == '<' || next == ':'
+}

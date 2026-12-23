@@ -1,0 +1,144 @@
+/// Statistical benchmarks for `bctx` run via `blood bench`.
+namespace bctx
+
+priv fn bench_ts_sample() -> str {
+    """
+import { readFile, writeFile } from "./fs";
+import type { Config, Logger } from "./types";
+
+/// Configuration loader with caching.
+export interface CacheOpts {
+    ttlMs: number;
+    maxEntries: number;
+}
+
+export class ConfigLoader {
+    private cache: Map<string, Config>;
+
+    load(path: string): Config {
+        const raw = readFile(path);
+        return parseConfig(raw);
+    }
+
+    save(path: string, cfg: Config): void {
+        const text = formatConfig(cfg);
+        writeFile(path, text);
+    }
+}
+
+export function parseConfig(raw: string): Config {
+    return JSON.parse(raw) as Config;
+}
+
+export function formatConfig(cfg: Config): string {
+    return JSON.stringify(cfg, null, 2);
+}
+
+export const resolvePath = (base: string, rel: string): string => normalize(base, rel);
+"""
+}
+
+priv fn bench_py_sample() -> str {
+    """
+import os
+from typing import List, Optional
+from auth import verify_token, load_keys
+
+class SessionManager:
+    \"\"\"Manage authenticated user sessions.\"\"\"
+    def authenticate(self, token: str) -> Optional[User]:
+        keys = load_keys()
+        return verify_token(token, keys)
+
+    def revoke(self, user_id: int) -> bool:
+        return remove_session(user_id)
+
+def build_context(user: User, max_tokens: int) -> str:
+    header = format_header(user)
+    return pack_tokens(header, max_tokens)
+
+async def fetch_profile(user_id: int) -> User:
+    return lookup_user(user_id)
+"""
+}
+
+priv fn bench_blood_sample() -> str {
+    """
+namespace demo
+
+/// Configuration for the engine.
+@derive(Eq, Show)
+pub struct EngineConfig {
+    pub limit: u64,
+    pub strict: bool,
+}
+
+pub fn run_engine(cfg: EngineConfig) -> u64 {
+    let base = compute_score(cfg.limit)
+    if cfg.strict { validate(base) } else { base }
+}
+
+priv fn compute_score(n: u64) -> u64 {
+    n * 2
+}
+
+priv fn validate(v: u64) -> u64 {
+    if v > 0 { v } else { 1 }
+}
+"""
+}
+
+pub fn bench_scan_ts(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_ts_sample()
+    let acc: u64 = 0
+    while b.step() {
+        let res = scan_file("ts", src)
+        acc = acc + res.symbols.len() + res.edges.len()
+    }
+    acc
+}
+
+pub fn bench_scan_python(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_py_sample()
+    let acc: u64 = 0
+    while b.step() {
+        let res = scan_file("py", src)
+        acc = acc + res.symbols.len() + res.edges.len()
+    }
+    acc
+}
+
+pub fn bench_scan_blood(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_blood_sample()
+    let acc: u64 = 0
+    while b.step() {
+        let res = scan_file("blood", src)
+        acc = acc + res.symbols.len() + res.edges.len()
+    }
+    acc
+}
+
+pub fn bench_glob_match(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if glob_match("**/*.generated.ts", "packages/api/src/v2/client.generated.ts") { acc += 1 }
+        if glob_match("src/**/*.blood", "src/scanner/blood.blood") { acc += 1 }
+        if !glob_match("*.png", "src/app/index.ts") { acc += 1 }
+    }
+    acc
+}
+
+pub fn bench_hash_fnv1a(mut b: std.perf.Bencher) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let sample = bench_ts_sample()
+    while buf.len() < 4096 {
+        buf.push_str(sample)
+    }
+    let data = buf.view_of()
+    let acc: u64 = 0
+    while b.step() {
+        let h = hash_bytes_hex(data)
+        acc = acc + h.len()
+    }
+    acc
+}

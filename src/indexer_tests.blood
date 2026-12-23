@@ -1,0 +1,35 @@
+namespace bctx
+
+test "index_repo performs incremental indexing and deletes removed files on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.create_dir("/proj")?
+        std.sys.Fs.create_dir("/proj/src")?
+        std.sys.write_text("/proj/src/a.ts", "export function alpha(): number { return beta(); }\n")?
+        std.sys.write_text("/proj/src/b.ts", "export function beta(): number { return 42; }\n")?
+
+        let s1 = index_repo("/proj")?
+        assert s1.files_seen == 2
+        assert s1.files_indexed == 2
+        assert s1.files_unchanged == 0
+        assert s1.symbols_total == 2
+
+        // Re-running without edits skips everything via mtime+size fast path.
+        let s2 = index_repo("/proj")?
+        assert s2.files_seen == 2
+        assert s2.files_indexed == 0
+        assert s2.files_unchanged == 2
+        assert s2.files_removed == 0
+
+        // Modify one file and delete the other.
+        std.sys.write_text("/proj/src/a.ts", "export function alphaUpdated(): number { return 99; }\n")?
+        std.sys.Fs.remove("/proj/src/b.ts")?
+
+        let s3 = index_repo("/proj")?
+        assert s3.files_seen == 1
+        assert s3.files_indexed == 1
+        assert s3.files_removed == 1
+        assert s3.symbols_total == 1
+        assert find_symbols_exact("alphaUpdated")?.len() == 1
+        assert find_symbols_exact("beta")?.len() == 0
+    }
+}

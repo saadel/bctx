@@ -1,0 +1,406 @@
+/// JSON-RPC 2.0 stdio MCP server exposing the 4 `bctx` tools.
+///
+/// Protocol version: `2024-11-05`.
+/// Uses `@derive(std.Json)` for all protocol payload serialization and parses
+/// incoming requests via `std.json.Cursor` so any valid JSON-RPC `id` type
+/// (number, string, or null) is echoed verbatim.
+namespace bctx
+
+@derive(std.Json, Eq, Show)
+pub struct McpServerInfo {
+    pub name: str,
+    pub version: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolCaps {
+    pub listChanged: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpCapabilities {
+    pub tools: McpToolCaps,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpInitResult {
+    pub protocolVersion: str,
+    pub capabilities: McpCapabilities,
+    pub serverInfo: McpServerInfo,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpContent {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpCallResult {
+    pub content: Vec<McpContent>,
+    pub isError: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpErrorBody {
+    pub code: i64,
+    pub message: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpSchemaProp {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub description: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpInputSchema {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub properties: Map<str, McpSchemaProp>,
+    pub required: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolDef {
+    pub name: str,
+    pub description: str,
+    pub inputSchema: McpInputSchema,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpListToolsResult {
+    pub tools: Vec<McpToolDef>,
+}
+
+/// Build the static `tools/list` payload describing the 4 `bctx` tools.
+pub fn mcp_tool_defs() -> McpListToolsResult {
+    let tools: Vec<McpToolDef> = []
+
+    let map_props: Map<str, McpSchemaProp> = Map.new()
+    map_props.insert("max_tokens", McpSchemaProp {
+        kind: "integer",
+        description: "Maximum token budget (approx 4 chars per token). Defaults to 1500.",
+    })
+    tools.push(McpToolDef {
+        name: "repo_map",
+        description: "Return a compressed tree of indexed files and exported signatures ranked by graph centrality, packed within max_tokens.",
+        inputSchema: McpInputSchema {
+            kind: "object",
+            properties: map_props,
+            required: [],
+        },
+    })
+
+    let slice_props: Map<str, McpSchemaProp> = Map.new()
+    slice_props.insert("symbol_or_query", McpSchemaProp {
+        kind: "string",
+        description: "Target symbol name or search query.",
+    })
+    slice_props.insert("max_tokens", McpSchemaProp {
+        kind: "integer",
+        description: "Maximum token budget (approx 4 chars per token). Defaults to 1200.",
+    })
+    tools.push(McpToolDef {
+        name: "context_slice",
+        description: "Return the target symbol definition plus direct callers, callees, and referenced types packed within max_tokens.",
+        inputSchema: McpInputSchema {
+            kind: "object",
+            properties: slice_props,
+            required: ["symbol_or_query"],
+        },
+    })
+
+    let impact_props: Map<str, McpSchemaProp> = Map.new()
+    impact_props.insert("file_or_symbol", McpSchemaProp {
+        kind: "string",
+        description: "Repository file path or symbol name to analyze.",
+    })
+    tools.push(McpToolDef {
+        name: "impact_radius",
+        description: "Find all downstream files, symbols, and test files that directly or transitively reference the target.",
+        inputSchema: McpInputSchema {
+            kind: "object",
+            properties: impact_props,
+            required: ["file_or_symbol"],
+        },
+    })
+
+    let search_props: Map<str, McpSchemaProp> = Map.new()
+    search_props.insert("query", McpSchemaProp {
+        kind: "string",
+        description: "Symbol name or keyword query.",
+    })
+    search_props.insert("limit", McpSchemaProp {
+        kind: "integer",
+        description: "Maximum number of results to return. Defaults to 15.",
+    })
+    tools.push(McpToolDef {
+        name: "fast_search",
+        description: "Hybrid FTS5 + BM25 + exact/trigram symbol search ranked by reference count.",
+        inputSchema: McpInputSchema {
+            kind: "object",
+            properties: search_props,
+            required: ["query"],
+        },
+    })
+
+    McpListToolsResult { tools }
+}
+
+priv fn rpc_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+priv fn rpc_err(id_json: str, code: i64, message: str) -> str {
+    let err_json = std.json.encode(McpErrorBody { code, message: message.clone() })
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":${err_json}}"
+}
+
+priv fn read_id_json(raw: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        let id_cur = cur.field("id")?
+        let n = id_cur.as_i64()?
+        "${n}"
+    } catch {
+        _ => {
+            let cur2 = std.json.Cursor.new(std.bytes.of_str(raw))
+            try {
+                let id_cur2 = cur2.field("id")?
+                let s = id_cur2.as_str()?
+                std.json.encode(s)
+            } catch {
+                _ => "null",
+            }
+        }
+    }
+}
+
+priv fn cursor_opt_str(raw: str, field: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        .Some(cur.field(field)?.as_str()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn args_opt_str(raw: str, field: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        .Some(cur.field("params")?.field("arguments")?.field(field)?.as_str()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn args_opt_u64(raw: str, field: str) -> Option<u64> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        .Some(cur.field("params")?.field("arguments")?.field(field)?.as_u64()?)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// Handle a single JSON-RPC 2.0 request line.
+/// Returns `.None` for notifications (no response required per spec).
+pub fn handle_mcp_line(repo_root: str, line: str) -> Option<str> needs { std.sys.Fs, sql.Db } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    // Validate well-formed JSON first.
+    let probe = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let method_opt: Option<str> = try {
+        let m = probe.field("method")?.as_str()?
+        .Some(m)
+    } catch {
+        std.json.Bad { .. } => {
+            // Check whether it was invalid JSON vs missing `method`.
+            if !trimmed.starts_with("{") {
+                return .Some(rpc_err("null", -32700, "Parse error"))
+            }
+            .None
+        }
+    }
+
+    let id_json = read_id_json(trimmed)
+    let .Some(method) = method_opt else {
+        return .Some(rpc_err(id_json, -32600, "Invalid Request: missing method"))
+    }
+
+    if method.starts_with("notifications/") {
+        return .None
+    }
+
+    if method == "initialize" {
+        let init = McpInitResult {
+            protocolVersion: "2024-11-05",
+            capabilities: McpCapabilities {
+                tools: McpToolCaps { listChanged: false },
+            },
+            serverInfo: McpServerInfo {
+                name: "bctx",
+                version: "0.1.0",
+            },
+        }
+        return .Some(rpc_ok(id_json, std.json.encode(init)))
+    }
+
+    if method == "ping" {
+        return .Some(rpc_ok(id_json, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(rpc_ok(id_json, std.json.encode(mcp_tool_defs())))
+    }
+
+    if method == "tools/call" {
+        let name_opt = try {
+            let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+            Option.Some(cur.field("params")?.field("name")?.as_str()?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(tool_name) = name_opt else {
+            return .Some(rpc_err(id_json, -32602, "Invalid params: missing tool name"))
+        }
+
+        let res = dispatch_mcp_tool(repo_root, tool_name, trimmed)
+        return .Some(rpc_ok(id_json, std.json.encode(res)))
+    }
+
+    .Some(rpc_err(id_json, -32601, "Method not found: ${method}"))
+}
+
+priv fn dispatch_mcp_tool(
+    repo_root: str,
+    tool_name: str,
+    raw: str,
+) -> McpCallResult needs { std.sys.Fs, sql.Db } {
+    if tool_name == "repo_map" {
+        let max_tokens = args_opt_u64(raw, "max_tokens") ?? 1500
+        return match (try repo_map(max_tokens)) {
+            .Ok(r) => McpCallResult {
+                content: [McpContent { kind: "text", text: r.text }],
+                isError: false,
+            },
+            .Err(e) => McpCallResult {
+                content: [McpContent { kind: "text", text: "repo_map error: ${e}" }],
+                isError: true,
+            },
+        }
+    }
+
+    if tool_name == "context_slice" {
+        let .Some(target) = args_opt_str(raw, "symbol_or_query") else {
+            return McpCallResult {
+                content: [McpContent { kind: "text", text: "Missing required argument: symbol_or_query" }],
+                isError: true,
+            }
+        }
+        let max_tokens = args_opt_u64(raw, "max_tokens") ?? 1200
+        return match (try context_slice(repo_root, target, max_tokens)) {
+            .Ok(r) => McpCallResult {
+                content: [McpContent { kind: "text", text: r.text }],
+                isError: false,
+            },
+            .Err(e) => McpCallResult {
+                content: [McpContent { kind: "text", text: "context_slice error: ${e}" }],
+                isError: true,
+            },
+        }
+    }
+
+    if tool_name == "impact_radius" {
+        let .Some(target) = args_opt_str(raw, "file_or_symbol") else {
+            return McpCallResult {
+                content: [McpContent { kind: "text", text: "Missing required argument: file_or_symbol" }],
+                isError: true,
+            }
+        }
+        return match (try impact_radius(target)) {
+            .Ok(r) => McpCallResult {
+                content: [McpContent { kind: "text", text: r.text }],
+                isError: false,
+            },
+            .Err(e) => McpCallResult {
+                content: [McpContent { kind: "text", text: "impact_radius error: ${e}" }],
+                isError: true,
+            },
+        }
+    }
+
+    if tool_name == "fast_search" {
+        let .Some(q) = args_opt_str(raw, "query") else {
+            return McpCallResult {
+                content: [McpContent { kind: "text", text: "Missing required argument: query" }],
+                isError: true,
+            }
+        }
+        let limit = args_opt_u64(raw, "limit") ?? 15
+        return match (try fast_search(q, limit)) {
+            .Ok(r) => McpCallResult {
+                content: [McpContent { kind: "text", text: r.text }],
+                isError: false,
+            },
+            .Err(e) => McpCallResult {
+                content: [McpContent { kind: "text", text: "fast_search error: ${e}" }],
+                isError: true,
+            },
+        }
+    }
+
+    McpCallResult {
+        content: [McpContent { kind: "text", text: "Unknown tool: ${tool_name}" }],
+        isError: true,
+    }
+}
+
+/// Run the stdio JSON-RPC 2.0 MCP server loop until EOF on stdin.
+pub fn run_mcp_server(repo_root: str) needs { std.sys.Fs, std.sys.Stdio, sql.Db } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        // Drain complete newline-delimited frames.
+        loop {
+            let nl_opt: Option<u64> = .None
+            let view = pending.view_of()
+            for i in 0..view.len() {
+                if view[i] == '\n' {
+                    nl_opt = .Some(i)
+                    break
+                }
+            }
+            let .Some(nl) = nl_opt else { break }
+            let line_bytes = view[0..nl]
+            let line = try { std.text.from_utf8_slice(line_bytes)? } catch { _ => "" }
+            let rest_buf = std.bytes.Bytes.with_capacity(view.len() - nl - 1)
+            if nl + 1 < view.len() {
+                rest_buf.push_bytes(view[(nl + 1)..view.len()])
+            }
+            pending = rest_buf
+            if handle_mcp_line(repo_root, line) is .Some(resp) {
+                std.sys.Stdio.write_out("${resp}\n")?
+            }
+        }
+    }
+    // Handle a trailing frame without newline at EOF.
+    if !pending.is_empty() {
+        let tail = try { pending.to_str()? } catch { _ => "" }
+        if handle_mcp_line(repo_root, tail) is .Some(resp) {
+            std.sys.Stdio.write_out("${resp}\n")?
+        }
+    }
+}
