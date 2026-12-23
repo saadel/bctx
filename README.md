@@ -22,6 +22,16 @@ blood build bctx.main -o bctx --release
 
 This produces a single **5.5 MB** native binary (`./bctx`).
 
+## Why Agents Use It (Token Receipt)
+
+Measured on this repository (~4 chars/token, comparing full file reads vs. `bctx`):
+
+| Task | Raw file reads | `bctx` output | Reduction |
+|---|---:|---:|---:|
+| Orient on repo (`bctx map -m 400`) | 31,400 tokens (10 source files) | **384 tokens** | **98.8%** |
+| Inspect `index_repo` + caller/db (`bctx slice index_repo -m 350`) | 7,565 tokens (3 files) | **350 tokens** | **95.4%** |
+| Impact of changing `scan_file` (`bctx impact scan_file`) | 6,664 tokens (6 files) | **131 tokens** | **98.0%** |
+
 ## CLI Usage
 
 ```sh
@@ -31,6 +41,27 @@ bctx slice <target> [-m max_tokens] [-p path] [--db path] # Definition + callers
 bctx impact <file_or_symbol> [-p path] [--db db_path]     # Transitive downstream files, symbols, and tests
 bctx search <query> [-l limit] [-p path] [--db db_path]   # Hybrid FTS5 + BM25 + exact/trigram search
 bctx mcp [-p path] [--db db_path]                         # Run JSON-RPC 2.0 MCP server over stdio
+```
+
+Example output (`bctx slice index_repo -m 350`):
+
+```text
+## fn index_repo (src/indexer.blood:37-153)
+37| pub fn index_repo(root: str) -> IndexStats needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, sql.Error } {
+38|     init_schema()?
+39|
+40|     let walked = walk_repo(root)?
+41|     let existing_rows = list_files()?
+42|     let existing_map: Map<str, FileRow> = Map.new()
+43|     for row in move existing_rows {
+44|         let k = row.path.clone()
+45|         existing_map.insert(move k, move row)
+46|     }
+47|
+48|     let seen_paths: Set<str> = Set.new()
+49|     let pending: Vec<PendingIndexFile> = []
+50|     let touches: Vec<PendingTouch> = []
+51|     let files_unchanged: u64 = 0
 ```
 
 ## MCP Configuration
@@ -70,6 +101,18 @@ Measured on Apple Silicon (`macOS 27.0.1`, `arm64`, Blood `v0.0.19` `--release` 
 | `bctx search parse_u64` | Hybrid FTS5 + BM25 + exact/ref boost | **1.55s** (`0.22s` user) |
 | `bctx index std/` (cold) | 600 files · 17,762 symbols · 73,274 edges | **2.35s** |
 | `bctx index std/` (incremental) | 600 files checked | **31.52ms** |
+
+### Warm MCP vs. Cold CLI
+
+One-shot CLI invocations cold-open the SQLite database on every command (so most of `bctx search`'s `1.55s` wall time on the 181 MB DB is startup + cold open, vs. `0.22s` user CPU). **`bctx mcp` keeps a single `sql.Db` handle open across the entire stdio session**, delivering sub-millisecond queries on this repo:
+
+| MCP call (`tools/call`, warm session) | Latency |
+|---|---:|
+| `initialize` (cold startup) | 3.62 ms |
+| `context_slice` (`index_repo`) | **0.26 ms** |
+| `impact_radius` (`scan_file`) | **0.27 ms** |
+| `repo_map` (`max_tokens: 400`) | **0.90 ms** |
+| `fast_search` (`repo_map`) | **1.84 ms** |
 
 ### Microbenchmarks (`blood bench --samples 10`, `-O3`)
 
