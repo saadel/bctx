@@ -429,15 +429,15 @@ pub fn dashboard_html() -> str {
 <main class="main">
   <section class="panel">
     <div class="panel-hdr">
-      <span class="panel-title">Search Symbols</span>
-      <span id="searchCount" class="panel-sub">type to search</span>
+      <span class="panel-title">Symbols</span>
+      <span id="searchCount" class="panel-sub"></span>
     </div>
     <div class="search-wrap">
-      <input id="searchInput" class="search-input" type="text" placeholder="Search symbols, files, signatures..." autocomplete="off">
+      <input id="searchInput" class="search-input" type="text" placeholder="Filter by symbol or file path" autocomplete="off">
     </div>
     <div id="langBar" class="chip-row lang-bar" style="border-top:none;border-bottom:1px solid var(--border);"></div>
     <div id="resultsList" class="results">
-      <div class="empty">Search for any symbol or click a target from the live MCP feed.</div>
+      <div class="empty">Type a symbol name or file path to search.</div>
     </div>
   </section>
 
@@ -452,7 +452,7 @@ pub fn dashboard_html() -> str {
       </div>
 
       <div id="sliceView">
-        <div id="sliceEmpty" class="empty">Select a symbol on the left to inspect its token-budgeted context slice.</div>
+        <div id="sliceEmpty" class="empty">Select a symbol to inspect its definition and references.</div>
         <pre id="sliceCode" class="code-box hidden"></pre>
         <div id="sliceMeta" class="chip-row hidden"></div>
       </div>
@@ -476,11 +476,10 @@ pub fn dashboard_html() -> str {
             <g id="graphViewport"></g>
           </svg>
           <div class="graph-legend">
-            <span><i class="dot" style="background:#58a6ff"></i>target</span>
-            <span><i class="dot" style="background:#bc8cff"></i>callee / type</span>
-            <span><i class="dot" style="background:#3fb950"></i>caller symbol / file</span>
-            <span><i class="dot" style="background:#f0883e"></i>test file</span>
-            <span>click node to pivot · drag to pan</span>
+            <span><i class="dot" style="background:#58a6ff"></i>Target</span>
+            <span><i class="dot" style="background:#bc8cff"></i>Callee or type</span>
+            <span><i class="dot" style="background:#3fb950"></i>Caller</span>
+            <span><i class="dot" style="background:#f0883e"></i>Test file</span>
           </div>
         </div>
         <div id="impactSummary" class="chip-row hidden"></div>
@@ -489,9 +488,9 @@ pub fn dashboard_html() -> str {
 
     <div class="panel">
       <div class="panel-hdr">
-        <span class="panel-title">Live MCP &amp; CLI Feed</span>
+        <span class="panel-title">Recent calls</span>
         <div style="display:flex;align-items:center;gap:10px;">
-          <span id="avgLatency" class="panel-sub">avg - µs</span>
+          <span id="avgLatency" class="panel-sub"></span>
           <button id="pollToggleBtn" class="btn btn-sm">Pause</button>
         </div>
       </div>
@@ -504,12 +503,12 @@ pub fn dashboard_html() -> str {
               <th>Target</th>
               <th>Latency</th>
               <th>Served</th>
-              <th>Raw Est.</th>
+              <th>Raw</th>
               <th>Saved</th>
             </tr>
           </thead>
           <tbody id="telemetryBody">
-            <tr><td colspan="7" class="empty">No telemetry yet. Run bctx mcp or CLI commands to populate live feed.</td></tr>
+            <tr><td colspan="7" class="empty">No recorded calls yet. Run a CLI or MCP query to populate this table.</td></tr>
           </tbody>
         </table>
       </div>
@@ -600,7 +599,7 @@ pub fn dashboard_html() -> str {
       }
       var rows = data.rows || [];
       if (!rows.length) {
-        el("telemetryBody").innerHTML = '<tr><td colspan="7" class="empty">No telemetry yet. Run bctx mcp or CLI commands to populate live feed.</td></tr>';
+        el("telemetryBody").innerHTML = '<tr><td colspan="7" class="empty">No recorded calls yet. Run a CLI or MCP query to populate this table.</td></tr>';
         return;
       }
       var html = "";
@@ -625,8 +624,8 @@ pub fn dashboard_html() -> str {
   function runSearch(q) {
     q = (q || "").trim();
     if (!q) {
-      el("searchCount").textContent = "type to search";
-      el("resultsList").innerHTML = '<div class="empty">Search for any symbol or click a target from the live MCP feed.</div>';
+      el("searchCount").textContent = "";
+      el("resultsList").innerHTML = '<div class="empty">Type a symbol name or file path to search.</div>';
       return;
     }
     el("searchCount").textContent = "searching...";

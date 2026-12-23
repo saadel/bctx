@@ -131,12 +131,6 @@ pub struct SumRow {
     pub total: i64,
 }
 
-@derive(sql.Row, Eq, Show)
-pub struct FileSizeRow {
-    pub path: str,
-    pub size: i64,
-}
-
 /// Initialize the `bctx` SQLite schema, indexes, FTS5 table, and triggers.
 /// Enables WAL mode and a 5s busy timeout so concurrent `bctx mcp` writers and
 /// `bctx ui` readers share `.bctx/index.db` without `SQLITE_BUSY`.
@@ -563,12 +557,4 @@ pub fn get_total_file_bytes() -> i64 needs { sql.Db } fails { sql.Error } {
         [],
     )?
     row.total
-}
-
-/// Return `(path, size)` for all indexed files (used for raw token estimates).
-pub fn list_file_sizes() -> Vec<FileSizeRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<FileSizeRow>(
-        "SELECT path, size FROM files",
-        [],
-    )?
 }

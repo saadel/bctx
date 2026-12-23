@@ -553,108 +553,16 @@ pub fn context_slice(
 }
 
 /// Tool 3: Transitive downstream impact radius for a file path or symbol name.
-/// Queries incoming edges per frontier name via `idx_edges_dst` so it scales
-/// cleanly to repositories with hundreds of thousands of edges.
+/// Delegates to `impact_graph` so BFS traversal and formatting live in one place.
 pub fn impact_radius(file_or_symbol: str) -> ImpactRadiusResult needs { sql.Db } fails { sql.Error } {
-    let norm = normalize_rel_path(file_or_symbol)
-    let matched_file_paths: Set<str> = Set.new()
-    let seed_names: Vec<str> = []
-    let visited_names: Set<str> = Set.new()
-
-    // Check matching files without loading symbols/edges upfront.
-    let all_files = list_files()?
-    for f in all_files {
-        if f.path == norm || f.path.ends_with("/${norm}") || base_name(f.path) == norm {
-            matched_file_paths.insert(f.path.clone())
-            let stem = strip_ext(base_name(f.path))
-            if !stem.is_empty() && visited_names.insert(stem.clone()) {
-                seed_names.push(stem)
-            }
-            let syms_in_file = list_symbols_for_file(f.path)?
-            for s in syms_in_file {
-                if visited_names.insert(s.name.clone()) {
-                    seed_names.push(s.name.clone())
-                }
-            }
-        }
-    }
-
-    // Also seed the literal query name as a symbol target.
-    if visited_names.insert(file_or_symbol.clone()) {
-        seed_names.push(file_or_symbol.clone())
-    }
-
-    // BFS over incoming edges up to 6 hops (bounded frontier to stay fast on giant hubs).
-    let downstream_files_set: Set<str> = Set.new()
-    let downstream_syms_set: Set<str> = Set.new()
-    let test_files_set: Set<str> = Set.new()
-    let frontier = seed_names
-    let hops: u64 = 0
-
-    while !frontier.is_empty() && hops < 6 {
-        let next_frontier: Vec<str> = []
-        let progressed = false
-        for target_name in frontier {
-            let incoming = list_incoming_edges(target_name)?
-            for e in incoming {
-                if matched_file_paths.contains(e.src_path) && hops == 0 && e.src_symbol == target_name {
-                    continue
-                }
-                progressed = true
-                if e.is_test != 0 || is_test_path(e.src_path) {
-                    test_files_set.insert(e.src_path.clone())
-                } else {
-                    downstream_files_set.insert(e.src_path.clone())
-                }
-                if !e.src_symbol.is_empty() && e.src_symbol != "<module>" {
-                    downstream_syms_set.insert("${e.src_symbol} (${e.src_path})")
-                    if next_frontier.len() < 256 && visited_names.insert(e.src_symbol.clone()) {
-                        next_frontier.push(e.src_symbol.clone())
-                    }
-                }
-            }
-        }
-        if progressed {
-            hops += 1
-        }
-        frontier = next_frontier
-    }
-
-    let downstream_files: Vec<str> = []
-    for p in downstream_files_set.items_view() {
-        downstream_files.push(p.clone())
-    }
-    downstream_files.sort()
-
-    let downstream_symbols: Vec<str> = []
-    for s in downstream_syms_set.items_view() {
-        downstream_symbols.push(s.clone())
-    }
-    downstream_symbols.sort()
-
-    let test_files: Vec<str> = []
-    for t in test_files_set.items_view() {
-        test_files.push(t.clone())
-    }
-    test_files.sort()
-
-    let out = std.bytes.Bytes.new()
-    out.push_str("Impact radius for: ${file_or_symbol}\n")
-    out.push_str("Downstream files (${downstream_files.len()}):\n")
-    for p in downstream_files { out.push_str("  - ${p}\n") }
-    out.push_str("Downstream symbols (${downstream_symbols.len()}):\n")
-    for s in downstream_symbols { out.push_str("  - ${s}\n") }
-    out.push_str("Test files (${test_files.len()}):\n")
-    for t in test_files { out.push_str("  - ${t}\n") }
-    let text = try { out.to_str()? } catch { _ => "" }
-
+    let g = impact_graph(file_or_symbol)?
     ImpactRadiusResult {
-        target: file_or_symbol.clone(),
-        downstream_files,
-        downstream_symbols,
-        test_files,
-        hops_traversed: hops,
-        text,
+        target: g.target,
+        downstream_files: g.downstream_files,
+        downstream_symbols: g.downstream_symbols,
+        test_files: g.test_files,
+        hops_traversed: g.hops_traversed,
+        text: g.text,
     }
 }
 
