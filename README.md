@@ -19,7 +19,7 @@ Measured on this repo (~4 chars/token, full file reads vs. `bctx`):
 
 ## Install & Build
 
-Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19`):
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.23`):
 
 ```sh
 curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
@@ -29,7 +29,7 @@ git clone https://github.com/saadel/bctx && cd bctx
 blood build bctx.main -o bctx --release
 ```
 
-Produces a **5.5 MB** native binary (`./bctx`).
+Produces a **6.2 MB** native binary (`./bctx`).
 
 ## MCP Setup
 
@@ -127,11 +127,11 @@ Apple Silicon (`macOS 27.0.1`, `arm64`, Blood `v0.0.19` `--release` / `-O3`).
 
 | Benchmark | Median | p95 | Peak RSS |
 |---|---:|---:|---:|
-| `bctx.bench_glob_match` | 809.7 ns/iter | 978.2 ns/iter | 1.8 MiB |
-| `bctx.bench_scan_blood` | 5.46 µs/iter | 6.10 µs/iter | 1.9 MiB |
-| `bctx.bench_scan_python` | 5.84 µs/iter | 6.35 µs/iter | 1.9 MiB |
-| `bctx.bench_hash_fnv1a` (4 KiB) | 6.28 µs/iter | 7.31 µs/iter | 1.9 MiB |
-| `bctx.bench_scan_ts` | 12.16 µs/iter | 12.51 µs/iter | 1.9 MiB |
+| `bctx.bench_glob_match` | 711.2 ns/iter | 777.1 ns/iter | 1.8 MiB |
+| `bctx.bench_scan_blood` | 4.86 µs/iter | 5.01 µs/iter | 1.9 MiB |
+| `bctx.bench_hash_fnv1a` (4 KiB) | 5.87 µs/iter | 5.93 µs/iter | 1.8 MiB |
+| `bctx.bench_scan_python` | 5.96 µs/iter | 6.20 µs/iter | 1.9 MiB |
+| `bctx.bench_scan_ts` | 11.78 µs/iter | 12.88 µs/iter | 1.9 MiB |
 
 </details>
 
@@ -151,4 +151,4 @@ All filesystem access declares `needs { std.sys.Fs }`, so tests run deterministi
 - `src/mcp.blood` — JSON-RPC 2.0 stdio server (`@derive(std.Json)`, `std.json.Cursor`).
 - `main.blood` — CLI (`@derive(cli.Command)`).
 
-> `bsqlite` (`v0.0.19`) does not yet support `tokenize='trigram'` or SQL `bm25()`. `bctx` uses FTS5 `unicode61` for candidate indexing and computes Okapi BM25 (`k1=1.2, b=0.75`), trigram overlap, and ref-count boosting in `src/tools.blood`.
+> `bsqlite` (`v0.0.23`) does not yet support `tokenize='trigram'` or SQL `bm25()`. `bctx` uses FTS5 `unicode61` for candidate indexing and computes Okapi BM25 (`k1=1.2, b=0.75`), trigram overlap, and ref-count boosting in `src/tools.blood`.

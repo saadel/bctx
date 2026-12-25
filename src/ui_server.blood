@@ -118,7 +118,7 @@ pub layer BctxUiApp(repo_root: str, db_path: str): http.App needs { std.sys.Fs, 
         let pairs = parse_query_pairs(req)
         match req.route_id() {
             ROUTE_INDEX => {
-                http.Response.html(200u16, http.SafeHtml.raw_trusted(dashboard_html()))
+                http.Response.html(200u16, html.Html.raw_trusted(dashboard_html()))
                     .with_header("Cache-Control", "no-store")
             },
             ROUTE_STATS => {
