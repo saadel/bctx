@@ -2,6 +2,8 @@
 
 A single-binary local codebase context engine for AI coding agents, written in Blood.
 
+AI coding agents burn context windows grepping and reading entire files just to trace one function. Run `bctx index` once, point your agent at `bctx mcp`, and it gets symbol definitions, call graphs, and downstream impact in sub-millisecond queries capped to a strict token budget.
+
 - **Zero `unsafe`, zero C/Tree-sitter FFI.** Embedded SQLite + FTS5 index (`.bctx/index.db`) via Blood's `sql.sqlite` (`bsqlite`).
 - **4 token-budgeted tools** over CLI and JSON-RPC 2.0 stdio MCP (`2024-11-05`): `repo_map`, `context_slice`, `impact_radius`, `fast_search`.
 - **Incremental indexing:** `mtime_ns + size` fast path with FNV-1a fallback, `.gitignore` support, binary detection, and stale-file pruning in one write transaction.
