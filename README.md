@@ -59,6 +59,7 @@ Produces a **6.2 MB** native binary (`./bctx`).
 
 ```sh
 bctx index [path] [--db db_path]                         # Build/update .bctx/index.db
+bctx init --claude|--opencode|--cursor [-p path] [--bin]  # Write stdio MCP config
 bctx map [-m max_tokens] [-p path] [--db db_path]         # Centrality-ranked tree + exported signatures
 bctx slice <target> [-m max_tokens] [-p path] [--db path] # Definition + callers + callees + referenced types
 bctx impact <file_or_symbol> [-p path] [--db db_path]     # Transitive downstream files, symbols, and tests

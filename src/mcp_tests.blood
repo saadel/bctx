@@ -77,3 +77,37 @@ test "mcp initialize, tools/list, tools/call, notifications, and error handling"
         assert summary.total_raw_tokens > 0
     }
 }
+
+test "mcp handles malformed and adversarial JSON-RPC frames safely on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.create_dir("/repo")?
+        let _ = index_repo("/repo")?
+
+        let bad_frames = [
+            "",
+            "   \t  ",
+            "{",
+            "}",
+            "[]",
+            "null",
+            "123",
+            "\"hello\"",
+            "{\"jsonrpc\":\"2.0\",\"id\":1}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":123}",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":null}",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"nonexistent\",\"arguments\":{}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fast_search\",\"arguments\":{\"query\":42,\"limit\":\"bad\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"repo_map\",\"arguments\":{\"max_tokens\":-1}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"bogus\"}",
+        ]
+        for frame in bad_frames {
+            let _ = handle_mcp_line("/repo", frame)
+        }
+
+        // Server remains responsive on a valid frame right after malformed inputs.
+        let ok_resp = handle_mcp_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/list\"}") ?? ""
+        assert ok_resp.contains("\"id\":99")
+        assert ok_resp.contains("\"repo_map\"")
+    }
+}

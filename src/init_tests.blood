@@ -1,0 +1,32 @@
+namespace bctx
+
+test "write_mcp_config generates valid configs for claude, opencode, and cursor on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/repo")?
+
+        let claude_path = write_mcp_config("/repo", .Claude, "/usr/local/bin/bctx", ".")?
+        assert claude_path == "/repo/.mcp.json"
+        let claude_body = std.sys.Fs.read_text(claude_path)?
+        assert claude_body.contains("\"mcpServers\"")
+        assert claude_body.contains("\"/usr/local/bin/bctx\"")
+        assert claude_body.contains("\"args\": [\"mcp\", \"-p\", \".\"]")
+
+        let opencode_path = write_mcp_config("/repo", .OpenCode, "/usr/local/bin/bctx", ".")?
+        assert opencode_path == "/repo/opencode.json"
+        let opencode_body = std.sys.Fs.read_text(opencode_path)?
+        assert opencode_body.contains("\"mcp\"")
+        assert opencode_body.contains("\"type\": \"local\"")
+        assert opencode_body.contains("\"/usr/local/bin/bctx\"")
+
+        let cursor_path = write_mcp_config("/repo", .Cursor, "/usr/local/bin/bctx", ".")?
+        assert cursor_path == "/repo/.cursor/mcp.json"
+        let cursor_body = std.sys.Fs.read_text(cursor_path)?
+        assert cursor_body.contains("\"mcpServers\"")
+        assert cursor_body.contains("\"command\": \"/usr/local/bin/bctx\"")
+    }
+}
+
+test "render_mcp_config escapes quotes and backslashes in paths" {
+    let body = render_mcp_config(.Claude, "C:\\tools\\\"bctx\".exe", ".")
+    assert body.contains("C:\\\\tools\\\\\\\"bctx\\\".exe")
+}

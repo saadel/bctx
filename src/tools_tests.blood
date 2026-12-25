@@ -85,3 +85,43 @@ test "fast_search ranks exact symbol match first and boosts by reference count" 
         assert partial.hits[0].name == "handleLogin"
     }
 }
+
+test "fast_search and tools handle empty repos and hostile FTS5 queries safely" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.Fs.create_dir("/empty")?
+        let _ = index_repo("/empty")?
+
+        let empty_map = repo_map(200)?
+        assert empty_map.files_total == 0
+        let empty_slice = context_slice("/empty", "missing", 200)?
+        assert !empty_slice.found
+        let empty_impact = impact_radius("missing")?
+        assert empty_impact.downstream_files.is_empty()
+
+        setup_sample_repo()?
+
+        let hostile_queries = [
+            "",
+            "   \t\n  ",
+            "\"\"\"unclosed quote",
+            "(((unbalanced parens",
+            "NEAR/3 (foo OR bar)",
+            "NOT AND OR NEAR",
+            "name:verifyToken",
+            "' OR 1=1; DROP TABLE symbols; --",
+            "***",
+            "---+++///\\\\\\",
+            "verifyToken\"* OR \"handleLogin",
+            "a b c d e f g h i j k l m n o p q r s t u v w x y z",
+        ]
+        for q in hostile_queries {
+            let res = fast_search(q, 5)?
+            assert res.hits.len() <= 5
+        }
+
+        // Valid query still works cleanly afterwards.
+        let ok = fast_search("verifyToken", 5)?
+        assert ok.hits.len() >= 1
+        assert ok.hits[0].name == "verifyToken"
+    }
+}

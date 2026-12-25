@@ -52,6 +52,18 @@ pub enum BctxCli {
         @cli.Command(help: "Custom SQLite index path (defaults to <path>/.bctx/index.db)")
         db: str = "",
     },
+    Init {
+        @cli.Command(help: "Write Claude Code config (.mcp.json)")
+        claude: bool = false,
+        @cli.Command(help: "Write OpenCode config (opencode.json)")
+        opencode: bool = false,
+        @cli.Command(help: "Write Cursor config (.cursor/mcp.json)")
+        cursor: bool = false,
+        @cli.Command(short: "p", help: "Repository path")
+        path: str = ".",
+        @cli.Command(help: "Path to bctx binary (defaults to invoked path or 'bctx')")
+        bin: str = "",
+    },
     Ui {
         @cli.Command(short: "p", help: "Repository path")
         path: str = ".",
@@ -253,6 +265,39 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 }
                 db_err => {
                     std.sys.Stdio.eprintln("bctx mcp failed: ${db_err}")
+                    1u8
+                }
+            }
+        }
+        .Init { claude, opencode, cursor, path, bin } => {
+            if !claude && !opencode && !cursor {
+                std.sys.Stdio.eprintln("bctx init: pass at least one of --claude, --opencode, or --cursor")
+                return 1u8
+            }
+            let bin_path = if !bin.is_empty() {
+                bin.clone()
+            } else if argv.len() > 0 && !argv[0].is_empty() {
+                argv[0].clone()
+            } else {
+                "bctx"
+            }
+            try {
+                if claude {
+                    let out = write_mcp_config(path, .Claude, bin_path, ".")?
+                    let _ = try std.sys.Stdio.write_out("Wrote ${out}\n")
+                }
+                if opencode {
+                    let out = write_mcp_config(path, .OpenCode, bin_path, ".")?
+                    let _ = try std.sys.Stdio.write_out("Wrote ${out}\n")
+                }
+                if cursor {
+                    let out = write_mcp_config(path, .Cursor, bin_path, ".")?
+                    let _ = try std.sys.Stdio.write_out("Wrote ${out}\n")
+                }
+                0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bctx init failed: I/O error")
                     1u8
                 }
             }

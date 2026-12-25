@@ -1,0 +1,93 @@
+/// Multi-client stdio MCP config generator (`bctx init`).
+namespace bctx
+
+@derive(Copy, Eq, Show)
+pub enum McpClient {
+    Claude,
+    OpenCode,
+    Cursor,
+}
+
+priv fn json_escape(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// Target config file path for a given MCP client inside `repo_root`.
+pub fn mcp_config_path(repo_root: str, client: McpClient) -> str {
+    match client {
+        .OpenCode => join_path(repo_root, "opencode.json"),
+        .Claude => join_path(repo_root, ".mcp.json"),
+        .Cursor => join_path(join_path(repo_root, ".cursor"), "mcp.json"),
+    }
+}
+
+/// Render the stdio MCP configuration JSON for `client`.
+pub fn render_mcp_config(client: McpClient, bin_path: str, repo_arg: str) -> str {
+    let bin_esc = json_escape(bin_path)
+    let repo_esc = json_escape(repo_arg)
+    match client {
+        .OpenCode => """
+{
+  "mcp": {
+    "bctx": {
+      "type": "local",
+      "command": ["${bin_esc}", "mcp", "-p", "${repo_esc}"]
+    }
+  }
+}
+""",
+        .Claude | .Cursor => """
+{
+  "mcpServers": {
+    "bctx": {
+      "command": "${bin_esc}",
+      "args": ["mcp", "-p", "${repo_esc}"]
+    }
+  }
+}
+""",
+    }
+}
+
+/// Write the MCP config file for `client` under `repo_root`, creating parent directories as needed.
+pub fn write_mcp_config(
+    repo_root: str,
+    client: McpClient,
+    bin_path: str,
+    repo_arg: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(repo_root)? {
+        std.sys.Fs.create_dir(repo_root)?
+    }
+    let out_path = mcp_config_path(repo_root, client)
+    if (try std.path.parent(out_path)) is .Ok(parent) {
+        if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+            std.sys.Fs.create_dir(parent)?
+        }
+    }
+    let content = render_mcp_config(client, bin_path, repo_arg)
+    std.sys.write_text(out_path, content)?
+    out_path
+}
