@@ -1,16 +1,25 @@
 # bctx
 
-A single-binary, pure-Blood local codebase context engine for AI coding agents.
+A single-binary local codebase context engine for AI coding agents, written in Blood.
 
-- **Pure Blood, zero `unsafe`, zero C/Tree-sitter FFI.** Built directly on Blood's `sql` / `sql.sqlite` (`bsqlite`) with an embedded SQLite + FTS5 index (`.bctx/index.db`).
-- **4 token-budgeted tools** over both CLI and JSON-RPC 2.0 stdio MCP (`2024-11-05`): `repo_map`, `context_slice`, `impact_radius`, and `fast_search`.
-- **Deterministic tests via typed effects:** All filesystem access declares `needs { std.sys.Fs }`, so walker, indexer, tool, and MCP tests run against `std.sys.MemFs`.
-- **Incremental indexing:** `mtime_ns + size` fast path with 64-bit FNV-1a content-hash fallback, nested `.gitignore` parsing, binary detection, and stale-file pruning in a single SQLite write transaction.
-- **Languages:** TypeScript/JS (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyi`), and Blood (`.blood`).
+- **Zero `unsafe`, zero C/Tree-sitter FFI.** Embedded SQLite + FTS5 index (`.bctx/index.db`) via Blood's `sql.sqlite` (`bsqlite`).
+- **4 token-budgeted tools** over CLI and JSON-RPC 2.0 stdio MCP (`2024-11-05`): `repo_map`, `context_slice`, `impact_radius`, `fast_search`.
+- **Incremental indexing:** `mtime_ns + size` fast path with FNV-1a fallback, `.gitignore` support, binary detection, and stale-file pruning in one write transaction.
+- **Languages:** TypeScript/JS (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyi`), Blood (`.blood`).
+
+## Token Receipt
+
+Measured on this repo (~4 chars/token, full file reads vs. `bctx`):
+
+| Task | Raw reads | `bctx` | Reduction |
+|---|---:|---:|---:|
+| Orient (`bctx map -m 400`) | 31,400 tokens (10 files) | **384 tokens** | **98.8%** |
+| Inspect `index_repo` (`bctx slice index_repo -m 350`) | 7,565 tokens (3 files) | **350 tokens** | **95.4%** |
+| Impact of `scan_file` (`bctx impact scan_file`) | 6,664 tokens (6 files) | **131 tokens** | **98.0%** |
 
 ## Install & Build
 
-Requires the [Blood toolchain](https://github.com/anomalyco/blood) (`v0.0.19`):
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.19`):
 
 ```sh
 curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
@@ -20,42 +29,44 @@ git clone https://github.com/saadel/bctx && cd bctx
 blood build bctx.main -o bctx --release
 ```
 
-This produces a single **5.5 MB** native binary (`./bctx`).
+Produces a **5.5 MB** native binary (`./bctx`).
 
-## Why Agents Use It (Token Receipt)
+## MCP Setup
 
-Measured on this repository (~4 chars/token, comparing full file reads vs. `bctx`):
+**OpenCode** (`opencode.json`):
 
-| Task | Raw file reads | `bctx` output | Reduction |
-|---|---:|---:|---:|
-| Orient on repo (`bctx map -m 400`) | 31,400 tokens (10 source files) | **384 tokens** | **98.8%** |
-| Inspect `index_repo` + caller/db (`bctx slice index_repo -m 350`) | 7,565 tokens (3 files) | **350 tokens** | **95.4%** |
-| Impact of changing `scan_file` (`bctx impact scan_file`) | 6,664 tokens (6 files) | **131 tokens** | **98.0%** |
+```json
+{
+  "mcp": {
+    "bctx": { "type": "local", "command": ["/path/to/bctx", "mcp", "-p", "."] }
+  }
+}
+```
 
-## CLI Usage
+**Claude Code** (`~/.claude.json` or `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "bctx": { "command": "/path/to/bctx", "args": ["mcp", "-p", "."] }
+  }
+}
+```
+
+## CLI
 
 ```sh
-bctx index [path] [--db db_path]                         # Build or incrementally update .bctx/index.db
+bctx index [path] [--db db_path]                         # Build/update .bctx/index.db
 bctx map [-m max_tokens] [-p path] [--db db_path]         # Centrality-ranked tree + exported signatures
 bctx slice <target> [-m max_tokens] [-p path] [--db path] # Definition + callers + callees + referenced types
 bctx impact <file_or_symbol> [-p path] [--db db_path]     # Transitive downstream files, symbols, and tests
 bctx search <query> [-l limit] [-p path] [--db db_path]   # Hybrid FTS5 + BM25 + exact/trigram search
-bctx mcp [-p path] [--db db_path]                         # Run JSON-RPC 2.0 MCP server over stdio
-bctx ui [-p path] [--db db_path] [--port 4321]            # Launch local web UI dashboard on 127.0.0.1:<port>
+bctx mcp [-p path] [--db db_path]                         # JSON-RPC 2.0 MCP server over stdio
+bctx ui [-p path] [--db db_path] [--port 4321]            # Local web UI on 127.0.0.1:<port>
 ```
 
-### Local Web UI (`bctx ui`)
-
-`bctx ui` embeds a single-page dark-mode dashboard served directly by Blood's `pkg/http` (`127.0.0.1:<port>`, default `4321`) with zero external frontend build steps or OS graphics dependencies:
-
-- **Top bar:** Repository path, file/symbol/edge counts, database size, **Re-index** button with live ms timing, and cumulative **Tokens Saved** counter.
-- **Search & Slice Inspector:** Instant `fast_search` results with click-to-inspect `context_slice` view showing `tokens_served` vs. `raw_tokens_estimate`.
-- **Interactive Impact Graph:** Inline SVG node-edge graph of callers, callees, and downstream test files from `/api/impact`.
-- **Live MCP & CLI Feed:** Auto-polling (every 2s) telemetry table recorded in `.bctx/index.db` (`telemetry` table, SQLite WAL mode with `busy_timeout=5000` for concurrent `bctx mcp` writes and `bctx ui` reads).
-
-JSON API endpoints: `GET /api/stats`, `GET /api/telemetry?limit=50`, `GET /api/search?q=<query>&limit=25`, `GET /api/slice?target=<symbol>&max_tokens=2000`, `GET /api/impact?target=<file_or_symbol>`, `POST /api/reindex`.
-
-Example output (`bctx slice index_repo -m 350`):
+<details>
+<summary>Example output (<code>bctx slice index_repo -m 350</code>)</summary>
 
 ```text
 ## fn index_repo (src/indexer.blood:37-153)
@@ -69,56 +80,41 @@ Example output (`bctx slice index_repo -m 350`):
 44|         let k = row.path.clone()
 45|         existing_map.insert(move k, move row)
 46|     }
-47|
-48|     let seen_paths: Set<str> = Set.new()
-49|     let pending: Vec<PendingIndexFile> = []
-50|     let touches: Vec<PendingTouch> = []
-51|     let files_unchanged: u64 = 0
 ```
 
-## MCP Configuration
+</details>
 
-### OpenCode (`opencode.json`)
+## Web UI (`bctx ui`)
 
-```json
-{
-  "mcp": {
-    "bctx": { "type": "local", "command": ["/path/to/bctx", "mcp", "-p", "."] }
-  }
-}
-```
+Embedded dark-mode dashboard served via Blood's `pkg/http` (zero frontend build step):
 
-### Claude Code (`~/.claude.json` or `.mcp.json`)
+- **Stats & Re-index:** File/symbol/edge counts, DB size, cumulative tokens saved, live re-index trigger.
+- **Search & Slice:** Instant `fast_search` with click-to-inspect `context_slice` (`tokens_served` vs. `raw_tokens_estimate`).
+- **Impact Graph:** Inline SVG caller/callee/test graph from `/api/impact`.
+- **Live Telemetry:** 2s-polling feed of MCP & CLI calls from the `telemetry` table (SQLite WAL + `busy_timeout=5000`).
 
-```json
-{
-  "mcpServers": {
-    "bctx": { "command": "/path/to/bctx", "args": ["mcp", "-p", "."] }
-  }
-}
-```
+Endpoints: `GET /api/stats`, `GET /api/telemetry?limit=50`, `GET /api/search?q=<q>&limit=25`, `GET /api/slice?target=<sym>&max_tokens=2000`, `GET /api/impact?target=<sym>`, `POST /api/reindex`.
 
 ## Benchmarks
 
-Measured on Apple Silicon (`macOS 27.0.1`, `arm64`, Blood `v0.0.19` `--release` / `-O3`):
+Apple Silicon (`macOS 27.0.1`, `arm64`, Blood `v0.0.19` `--release` / `-O3`).
 
-### `anomalyco/blood` (`v0.0.19`) end-to-end CLI
+### `anomalyco/blood` (`v0.0.19`) CLI
 
 | Workload | Result | Time |
 |---|---:|---:|
-| `bctx index` (cold, full repo) | 5,768 files · 3,675,769 lines · 128,387 symbols · 670,230 edges (181 MB DB) | **27.26s** |
+| `bctx index` (cold) | 5,768 files · 3.68M lines · 128,387 symbols · 670,230 edges (181 MB DB) | **27.26s** |
 | `bctx index` (incremental, 0 changed) | 5,768 files checked | **355.72ms** |
-| `bctx slice parse_u64` | Full definition + callers/callees/types | **0.21s** |
+| `bctx slice parse_u64` | Definition + callers/callees/types | **0.21s** |
 | `bctx impact hash_bytes` | 154 downstream files across 670,230 edges | **0.38s** |
 | `bctx search parse_u64` | Hybrid FTS5 + BM25 + exact/ref boost | **1.55s** (`0.22s` user) |
-| `bctx index std/` (cold) | 600 files · 17,762 symbols · 73,274 edges | **2.35s** |
-| `bctx index std/` (incremental) | 600 files checked | **31.52ms** |
+| `bctx index std/` (cold / incremental) | 600 files · 17,762 symbols · 73,274 edges | **2.35s** / **31.52ms** |
 
-### Warm MCP vs. Cold CLI
+### Warm MCP Session
 
-One-shot CLI invocations cold-open the SQLite database on every command (so most of `bctx search`'s `1.55s` wall time on the 181 MB DB is startup + cold open, vs. `0.22s` user CPU). **`bctx mcp` keeps a single `sql.Db` handle open across the entire stdio session**, delivering sub-millisecond queries on this repo:
+`bctx mcp` holds a single `sql.Db` handle open across the stdio session (avoiding per-command cold DB opens):
 
-| MCP call (`tools/call`, warm session) | Latency |
+| MCP `tools/call` | Latency |
 |---|---:|
 | `initialize` (cold startup) | 3.62 ms |
 | `context_slice` (`index_repo`) | **0.26 ms** |
@@ -126,7 +122,8 @@ One-shot CLI invocations cold-open the SQLite database on every command (so most
 | `repo_map` (`max_tokens: 400`) | **0.90 ms** |
 | `fast_search` (`repo_map`) | **1.84 ms** |
 
-### Microbenchmarks (`blood bench --samples 10`, `-O3`)
+<details>
+<summary>Microbenchmarks (<code>blood bench --samples 10</code>, <code>-O3</code>)</summary>
 
 | Benchmark | Median | p95 | Peak RSS |
 |---|---:|---:|---:|
@@ -136,23 +133,22 @@ One-shot CLI invocations cold-open the SQLite database on every command (so most
 | `bctx.bench_hash_fnv1a` (4 KiB) | 6.28 µs/iter | 7.31 µs/iter | 1.9 MiB |
 | `bctx.bench_scan_ts` | 12.16 µs/iter | 12.51 µs/iter | 1.9 MiB |
 
-## Development
+</details>
+
+## Development & Architecture
 
 ```sh
-blood check
-blood test
-blood bench --samples 10
-blood build bctx.main -o bctx --release
+blood check && blood test && blood bench --samples 10
 ```
 
-### Architecture
+All filesystem access declares `needs { std.sys.Fs }`, so tests run deterministically against `std.sys.MemFs`.
 
-- `src/walker.blood` — `.gitignore`-aware directory walker (`needs { std.sys.Fs }`), iterative DP glob matcher, binary detection, FNV-1a content hashing.
-- `src/scanner/{common,ts_js,python,blood}.blood` — hand-written structural scanners for symbols, line ranges, imports, call edges, and signature type refs.
-- `src/db.blood` — embedded SQLite schema (`files`, `symbols`, `edges`, external-content FTS5 `fts_symbols` with triggers) via `sql` / `sql.sqlite`.
+- `src/walker.blood` — `.gitignore`-aware walker, iterative DP glob matcher, binary detection, FNV-1a hashing.
+- `src/scanner/{common,ts_js,python,blood}.blood` — structural scanners for symbols, line ranges, imports, call edges, type refs.
+- `src/db.blood` — SQLite schema (`files`, `symbols`, `edges`, `fts_symbols`) via `sql.sqlite`.
 - `src/indexer.blood` — single-transaction incremental indexer.
-- `src/tools.blood` — `repo_map`, `context_slice`, `impact_radius`, and `fast_search` with strict `max_tokens` budgeting (~4 chars/token).
-- `src/mcp.blood` — JSON-RPC 2.0 stdio MCP server using `@derive(std.Json)` and `std.json.Cursor`.
-- `main.blood` — CLI using `@derive(cli.Command)`.
+- `src/tools.blood` — `repo_map`, `context_slice`, `impact_radius`, `fast_search` with `max_tokens` budgeting.
+- `src/mcp.blood` — JSON-RPC 2.0 stdio server (`@derive(std.Json)`, `std.json.Cursor`).
+- `main.blood` — CLI (`@derive(cli.Command)`).
 
-> Note: Blood's `bsqlite` (`v0.0.19`) does not yet implement `tokenize='trigram'` or the SQL `bm25()` function (`Error.Unsupported`). `bctx` uses a real FTS5 `unicode61` virtual table with triggers for candidate indexing and layers pure-Blood Okapi BM25 (`k1=1.2, b=0.75`), trigram fuzzy overlap, and reference-count boosting in `src/tools.blood`.
+> `bsqlite` (`v0.0.19`) does not yet support `tokenize='trigram'` or SQL `bm25()`. `bctx` uses FTS5 `unicode61` for candidate indexing and computes Okapi BM25 (`k1=1.2, b=0.75`), trigram overlap, and ref-count boosting in `src/tools.blood`.
