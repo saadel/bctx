@@ -100,18 +100,18 @@ Endpoints: `GET /api/stats`, `GET /api/telemetry?limit=50`, `GET /api/search?q=<
 
 ## Benchmarks
 
-Apple Silicon (`macOS 27.0.1`, `arm64`, Blood `v0.0.19` `--release` / `-O3`).
+Apple Silicon (`macOS 27.0.1`, `arm64`, Blood `v0.0.23` `--release` / `-O3`).
 
-### `anomalyco/blood` (`v0.0.19`) CLI
+### `anomalyco/blood` (`v0.0.23`) CLI
 
 | Workload | Result | Time |
 |---|---:|---:|
-| `bctx index` (cold) | 5,768 files · 3.68M lines · 128,387 symbols · 670,230 edges (181 MB DB) | **27.26s** |
-| `bctx index` (incremental, 0 changed) | 5,768 files checked | **355.72ms** |
-| `bctx slice parse_u64` | Definition + callers/callees/types | **0.21s** |
-| `bctx impact hash_bytes` | 154 downstream files across 670,230 edges | **0.38s** |
-| `bctx search parse_u64` | Hybrid FTS5 + BM25 + exact/ref boost | **1.55s** (`0.22s` user) |
-| `bctx index std/` (cold / incremental) | 600 files · 17,762 symbols · 73,274 edges | **2.35s** / **31.52ms** |
+| `bctx index` (cold) | 6,286 files · 147,049 symbols · 791,654 edges (143 MB DB) | **35.87s** |
+| `bctx index` (incremental, 0 changed) | 6,286 files checked | **368.07ms** |
+| `bctx slice parse_u64` | Definition + callers/callees/types | **0.26s** (`0.18s` user) |
+| `bctx impact hash_bytes` | 81 downstream files across 791,654 edges | **0.46s** (`0.34s` user) |
+| `bctx search parse_u64` | Hybrid FTS5 + BM25 + exact/ref boost | **0.40s** (`0.27s` user) |
+| `bctx index std/` (cold / incremental) | 654 files · 19,927 symbols · 84,657 edges | **2.93s** / **34.21ms** |
 
 ### Warm MCP Session
 
