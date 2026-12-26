@@ -1,6 +1,7 @@
 Package {
     name: "bctx"
     version: "0.1.0"
+    toolchain: "0.0.23"
     entry: "bctx.main"
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
