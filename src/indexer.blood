@@ -22,6 +22,7 @@ priv struct PendingIndexFile {
     priv scanned: ScanResult,
 }
 
+@derive(Copy)
 priv struct PendingTouch {
     priv file_id: i64,
     priv size_i: i64,

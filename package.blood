@@ -1,8 +1,9 @@
 Package {
     name: "bctx"
     version: "0.1.0"
-    toolchain: "0.0.23"
+    toolchain: "0.0.24"
     entry: "bctx.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

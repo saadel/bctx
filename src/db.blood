@@ -40,12 +40,12 @@ pub struct EdgeRow {
     pub line: i64,
 }
 
-@derive(sql.Row, Eq, Show)
+@derive(Copy, sql.Row, Eq, Show)
 pub struct CountRow {
     pub cnt: i64,
 }
 
-@derive(sql.Row, Eq, Show)
+@derive(Copy, sql.Row, Eq, Show)
 pub struct IdRow {
     pub id: i64,
 }
@@ -102,7 +102,7 @@ pub struct TelemetryRow {
     pub raw_tokens_estimate: i64,
 }
 
-@derive(sql.Row, Eq, Show)
+@derive(Copy, sql.Row, Eq, Show)
 pub struct TelemetrySummaryRow {
     pub total_calls: i64,
     pub total_served: i64,
@@ -126,7 +126,7 @@ pub struct LangCountRow {
     pub total_bytes: i64,
 }
 
-@derive(sql.Row, Eq, Show)
+@derive(Copy, sql.Row, Eq, Show)
 pub struct SumRow {
     pub total: i64,
 }

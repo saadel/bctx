@@ -99,12 +99,12 @@ pub fn strip_line_comment(line: str, prefix: str) -> str {
             continue
         }
         if !in_sq && !in_dq && plen > 0 && i + plen <= line.len() {
-            let matched = true
-            for k in 0..plen {
+            let matched = for k in 0..plen {
                 if line.byte(i + k) != prefix.byte(k) {
-                    matched = false
-                    break
+                    break false
                 }
+            } else {
+                true
             }
             if matched {
                 return line[0..i].clone()

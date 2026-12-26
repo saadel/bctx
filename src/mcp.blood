@@ -12,7 +12,7 @@ pub struct McpServerInfo {
     pub version: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 pub struct McpToolCaps {
     pub listChanged: bool = false,
 }
