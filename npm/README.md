@@ -1,6 +1,6 @@
 # @saadel/bctx
 
-Prebuilt native binary wrapper for [bctx](https://github.com/saadel/bctx) — a single-binary local codebase context engine for AI coding agents, written in Blood.
+Prebuilt native binary wrapper for [bctx](https://github.com/saadel/bctx): a single-binary local codebase context engine for AI coding agents, written in Blood.
 
 ## Install
 

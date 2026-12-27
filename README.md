@@ -7,7 +7,7 @@ A single-binary local codebase context engine for AI coding agents, written in B
 
 AI coding agents burn context windows grepping and reading entire files just to trace one function. Run `bctx index` once, point your agent at `bctx mcp`, and it gets symbol definitions, call graphs, and downstream impact in sub-millisecond queries capped to a strict token budget.
 
-- **Zero `unsafe`, zero C/Tree-sitter FFI.** Embedded SQLite + FTS5 index (`.bctx/index.db`) via Blood's `sql.sqlite` (`bsqlite`).
+- **Embedded SQLite + FTS5 index** (`.bctx/index.db`) with no external runtime dependencies.
 - **4 token-budgeted tools** over CLI and JSON-RPC 2.0 stdio MCP (`2024-11-05`): `repo_map`, `context_slice`, `impact_radius`, `fast_search`.
 - **Incremental indexing:** `mtime_ns + size` fast path with FNV-1a fallback, `.gitignore` support, binary detection, and stale-file pruning in one write transaction.
 - **Languages:** TypeScript/JS (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyi`), Blood (`.blood`).
@@ -175,12 +175,12 @@ blood check && blood test && blood bench --samples 10
 
 All filesystem access declares `needs { std.sys.Fs }`, so tests run deterministically against `std.sys.MemFs`.
 
-- `src/walker.blood` — `.gitignore`-aware walker, iterative DP glob matcher, binary detection, FNV-1a hashing.
-- `src/scanner/{common,ts_js,python,blood}.blood` — structural scanners for symbols, line ranges, imports, call edges, type refs.
-- `src/db.blood` — SQLite schema (`files`, `symbols`, `edges`, `fts_symbols`) via `sql.sqlite`.
-- `src/indexer.blood` — single-transaction incremental indexer.
-- `src/tools.blood` — `repo_map`, `context_slice`, `impact_radius`, `fast_search` with `max_tokens` budgeting.
-- `src/mcp.blood` — JSON-RPC 2.0 stdio server (`@derive(std.Json)`, `std.json.Cursor`).
-- `main.blood` — CLI (`@derive(cli.Command)`).
+- `src/walker.blood`: `.gitignore`-aware walker, iterative DP glob matcher, binary detection, FNV-1a hashing.
+- `src/scanner/{common,ts_js,python,blood}.blood`: structural scanners for symbols, line ranges, imports, call edges, type refs.
+- `src/db.blood`: SQLite schema (`files`, `symbols`, `edges`, `fts_symbols`) via `sql.sqlite`.
+- `src/indexer.blood`: single-transaction incremental indexer.
+- `src/tools.blood`: `repo_map`, `context_slice`, `impact_radius`, `fast_search` with `max_tokens` budgeting.
+- `src/mcp.blood`: JSON-RPC 2.0 stdio server (`@derive(std.Json)`, `std.json.Cursor`).
+- `main.blood`: CLI (`@derive(cli.Command)`).
 
 > `bsqlite` (`v0.0.23`) does not yet support `tokenize='trigram'` or SQL `bm25()`. `bctx` uses FTS5 `unicode61` for candidate indexing and computes Okapi BM25 (`k1=1.2, b=0.75`), trigram overlap, and ref-count boosting in `src/tools.blood`.

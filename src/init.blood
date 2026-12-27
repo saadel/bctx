@@ -107,7 +107,7 @@ name: bctx
 description: Navigate, understand, and assess change impact in codebases using the `bctx` CLI before reading whole files. Use when orienting in a repo, tracing callers/callees, searching symbols, or checking blast radius before edits.
 ---
 
-# bctx — Token-Budgeted Codebase Context
+# bctx: Token-Budgeted Codebase Context
 
 Use `${bin}` before grepping or reading whole files in large repos (supports TS/JS, Python, and Blood; auto-indexes into `.bctx/index.db` on first query).
 
