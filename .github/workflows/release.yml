@@ -158,21 +158,24 @@ jobs:
   npm:
     needs: release
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') && env.NPM_TOKEN != ''
+    if: startsWith(github.ref, 'refs/tags/v')
     env:
       NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 
     steps:
       - name: Checkout
+        if: env.NPM_TOKEN != ''
         uses: actions/checkout@v4
 
       - name: Setup Node.js
+        if: env.NPM_TOKEN != ''
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
       - name: Sync version and publish
+        if: env.NPM_TOKEN != ''
         working-directory: npm
         shell: bash
         env:
