@@ -71,6 +71,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           blood test
           blood build bctx.main -o bctx --release
