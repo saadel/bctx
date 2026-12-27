@@ -1,0 +1,46 @@
+{
+  "name": "@saadel/bctx",
+  "version": "0.1.0",
+  "description": "Single-binary local codebase context engine for AI coding agents (written in Blood).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/saadel/bctx.git"
+  },
+  "homepage": "https://github.com/saadel/bctx",
+  "bugs": {
+    "url": "https://github.com/saadel/bctx/issues"
+  },
+  "keywords": [
+    "bctx",
+    "mcp",
+    "codebase",
+    "context",
+    "ai-agents",
+    "sqlite",
+    "fts5",
+    "blood"
+  ],
+  "bin": {
+    "bctx": "bin/bctx.js"
+  },
+  "files": [
+    "bin/bctx.js",
+    "install.js",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ]
+}

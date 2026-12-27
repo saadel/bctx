@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve versions
+        id: versions
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            ver="$(grep -m1 'version:' package.blood | sed -E 's/.*"([^"]+)".*/\1/')"
+            echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          fi
+          blood_ver="$(grep -m1 'toolchain:' package.blood | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "blood_version=${blood_ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_VER="${{ steps.versions.outputs.blood_version }}"
+          ARCH="${{ matrix.target }}"
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-${ARCH}.tar.gz"
+          mkdir -p "$HOME/.blood"
+          curl -fsSL "$URL" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          if [[ -x "$HOME/.blood/blood" && ! -e "$HOME/.blood/bin/blood" ]]; then
+            mkdir -p "$HOME/.blood/bin"
+            ln -s "$HOME/.blood/blood" "$HOME/.blood/bin/blood"
+          fi
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Ensure Clang 16+ (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Check, test, and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood test
+          blood build bctx.main -o bctx --release
+          ./bctx --help >/dev/null || true
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.versions.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          STAGE="bctx-${VER}-${TARGET}"
+          mkdir -p "dist/${STAGE}"
+          cp bctx LICENSE README.md "dist/${STAGE}/"
+          chmod +x "dist/${STAGE}/bctx"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bctx-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+
+      - name: Update Homebrew tap
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          SHA_MAC_ARM="$(grep 'macos-arm64.tar.gz' dist/SHA256SUMS.txt | awk '{print $1}')"
+          SHA_LINUX_X64="$(grep 'linux-x86_64.tar.gz' dist/SHA256SUMS.txt | awk '{print $1}')"
+          SHA_LINUX_ARM="$(grep 'linux-arm64.tar.gz' dist/SHA256SUMS.txt | awk '{print $1}')"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/saadel/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          sed \
+            -e "s/__VERSION__/${VER}/g" \
+            -e "s/__SHA_MACOS_ARM64__/${SHA_MAC_ARM}/g" \
+            -e "s/__SHA_LINUX_X86_64__/${SHA_LINUX_X64}/g" \
+            -e "s/__SHA_LINUX_ARM64__/${SHA_LINUX_ARM}/g" \
+            packaging/homebrew/bctx.rb > /tmp/homebrew-tap/Formula/bctx.rb
+
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/bctx.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "bctx ${VER}"
+            git push
+          fi
+
+  npm:
+    needs: release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') && env.NPM_TOKEN != ''
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Sync version and publish
+        working-directory: npm
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = process.argv[1];
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          " "$VER"
+          npm publish --access public

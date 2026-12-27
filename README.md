@@ -1,5 +1,8 @@
 # bctx
 
+[![GitHub Downloads](https://img.shields.io/github/downloads/saadel/bctx/total?label=github%20downloads)](https://github.com/saadel/bctx/releases)
+[![npm Downloads](https://img.shields.io/npm/dm/@saadel/bctx?label=npm%20downloads)](https://www.npmjs.com/package/@saadel/bctx)
+
 A single-binary local codebase context engine for AI coding agents, written in Blood.
 
 AI coding agents burn context windows grepping and reading entire files just to trace one function. Run `bctx index` once, point your agent at `bctx mcp`, and it gets symbol definitions, call graphs, and downstream impact in sub-millisecond queries capped to a strict token budget.
@@ -21,7 +24,23 @@ Measured on this repo (~4 chars/token, full file reads vs. `bctx`):
 
 ## Install & Build
 
-Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.23`):
+### Homebrew
+
+```sh
+brew install saadel/tap/bctx
+```
+
+### npm
+
+```sh
+npm install -g @saadel/bctx
+# or run directly:
+npx -y @saadel/bctx mcp -p .
+```
+
+### From source
+
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.25`):
 
 ```sh
 curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
