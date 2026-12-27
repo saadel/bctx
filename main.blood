@@ -59,6 +59,8 @@ pub enum BctxCli {
         opencode: bool = false,
         @cli.Command(help: "Write Cursor config (.cursor/mcp.json)")
         cursor: bool = false,
+        @cli.Command(help: "Write agent skill (.agents/skills/bctx/SKILL.md)")
+        skill: bool = false,
         @cli.Command(short: "p", help: "Repository path")
         path: str = ".",
         @cli.Command(help: "Path to bctx binary (defaults to invoked path or 'bctx')")
@@ -269,9 +271,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 }
             }
         }
-        .Init { claude, opencode, cursor, path, bin } => {
-            if !claude && !opencode && !cursor {
-                std.sys.Stdio.eprintln("bctx init: pass at least one of --claude, --opencode, or --cursor")
+        .Init { claude, opencode, cursor, skill, path, bin } => {
+            if !claude && !opencode && !cursor && !skill {
+                std.sys.Stdio.eprintln("bctx init: pass at least one of --skill, --claude, --opencode, or --cursor")
                 return 1u8
             }
             let bin_path = if !bin.is_empty() {
@@ -282,6 +284,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 "bctx"
             }
             try {
+                if skill {
+                    let out = write_skill_file(path, bin_path)?
+                    let _ = try std.sys.Stdio.write_out("Wrote ${out}\n")
+                }
                 if claude {
                     let out = write_mcp_config(path, .Claude, bin_path, ".")?
                     let _ = try std.sys.Stdio.write_out("Wrote ${out}\n")

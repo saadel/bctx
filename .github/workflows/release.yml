@@ -49,12 +49,12 @@ jobs:
           URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/blood-${BLOOD_VER}-${ARCH}.tar.gz"
           mkdir -p "$HOME/.blood"
           curl -fsSL "$URL" -o /tmp/blood.tar.gz
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           if [[ -x "$HOME/.blood/blood" && ! -e "$HOME/.blood/bin/blood" ]]; then
             mkdir -p "$HOME/.blood/bin"
             ln -s "$HOME/.blood/blood" "$HOME/.blood/bin/blood"
           fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
       - name: Ensure Clang 16+ (Linux)

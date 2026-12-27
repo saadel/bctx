@@ -52,6 +52,16 @@ blood build bctx.main -o bctx --release
 
 Produces a **6.2 MB** native binary (`./bctx`).
 
+## Agent Skill (Recommended)
+
+For zero standing schema overhead in any agent with a shell (Claude Code, OpenCode, Cursor, Codex, Antigravity), drop the skill into your repo:
+
+```sh
+bctx init --skill -p .
+```
+
+Writes `.agents/skills/bctx/SKILL.md` (also checked into this repo at [skills/bctx/SKILL.md](skills/bctx/SKILL.md)), teaching agents the `map → search → slice → impact` loop with tight token budgets.
+
 ## MCP Setup
 
 **OpenCode** (`opencode.json`):

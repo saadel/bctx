@@ -71,6 +71,16 @@ pub fn render_mcp_config(client: McpClient, bin_path: str, repo_arg: str) -> str
     }
 }
 
+priv fn ensure_parent_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt = try std.path.parent(path)
+    if parent_opt is .Ok(parent) {
+        if !parent.is_empty() && parent != "/" && parent != "." && !std.sys.Fs.exists(parent)? {
+            ensure_parent_dirs(parent)?
+            std.sys.Fs.create_dir(parent)?
+        }
+    }
+}
+
 /// Write the MCP config file for `client` under `repo_root`, creating parent directories as needed.
 pub fn write_mcp_config(
     repo_root: str,
@@ -82,12 +92,47 @@ pub fn write_mcp_config(
         std.sys.Fs.create_dir(repo_root)?
     }
     let out_path = mcp_config_path(repo_root, client)
-    if (try std.path.parent(out_path)) is .Ok(parent) {
-        if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
-            std.sys.Fs.create_dir(parent)?
-        }
-    }
+    ensure_parent_dirs(out_path)?
     let content = render_mcp_config(client, bin_path, repo_arg)
     std.sys.write_text(out_path, content)?
+    out_path
+}
+
+/// Render the concise `SKILL.md` file instructing AI coding agents to use `bctx` CLI.
+pub fn render_skill_md(bin_path: str) -> str {
+    let bin = if bin_path.is_empty() { "bctx" } else { bin_path }
+    """
+---
+name: bctx
+description: Navigate, understand, and assess change impact in codebases using the `bctx` CLI before reading whole files. Use when orienting in a repo, tracing callers/callees, searching symbols, or checking blast radius before edits.
+---
+
+# bctx — Token-Budgeted Codebase Context
+
+Use `${bin}` before grepping or reading whole files in large repos (supports TS/JS, Python, and Blood; auto-indexes into `.bctx/index.db` on first query).
+
+## Workflow
+
+1. **Orient first:** `${bin} map -m 400`
+2. **Find a symbol:** `${bin} search <query> -l 10`
+3. **Inspect definition + callers/callees:** `${bin} slice <symbol> -m 350`
+4. **Check blast radius before editing:** `${bin} impact <file_or_symbol>`
+
+## Rules
+
+- Keep `-m` budgets tight (`350–600` tokens) and only read full files when you need to edit lines outside the returned slice.
+- After major refactors or branch switches, run `${bin} index` to refresh `.bctx/index.db`.
+- For monorepos or subdirectories, pass `-p <path>` to target a specific repo root.
+"""
+}
+
+/// Write `.agents/skills/bctx/SKILL.md` inside `repo_root`.
+pub fn write_skill_file(
+    repo_root: str,
+    bin_path: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out_path = join_path(join_path(join_path(repo_root, ".agents"), "skills"), join_path("bctx", "SKILL.md"))
+    ensure_parent_dirs(out_path)?
+    std.sys.write_text(out_path, render_skill_md(bin_path))?
     out_path
 }

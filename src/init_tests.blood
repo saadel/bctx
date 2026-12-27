@@ -30,3 +30,15 @@ test "render_mcp_config escapes quotes and backslashes in paths" {
     let body = render_mcp_config(.Claude, "C:\\tools\\\"bctx\".exe", ".")
     assert body.contains("C:\\\\tools\\\\\\\"bctx\\\".exe")
 }
+
+test "write_skill_file generates .agents/skills/bctx/SKILL.md on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/repo")?
+        let skill_path = write_skill_file("/repo", "bctx")?
+        assert skill_path == "/repo/.agents/skills/bctx/SKILL.md"
+        let body = std.sys.Fs.read_text(skill_path)?
+        assert body.contains("name: bctx")
+        assert body.contains("bctx map -m 400")
+        assert body.contains("bctx impact <file_or_symbol>")
+    }
+}
