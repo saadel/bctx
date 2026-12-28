@@ -40,7 +40,7 @@ npx -y @saadel/bctx mcp -p .
 
 ### From source
 
-Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.25`):
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.26`):
 
 ```sh
 curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
@@ -183,4 +183,4 @@ All filesystem access declares `needs { std.sys.Fs }`, so tests run deterministi
 - `src/mcp.blood`: JSON-RPC 2.0 stdio server (`@derive(std.Json)`, `std.json.Cursor`).
 - `main.blood`: CLI (`@derive(cli.Command)`).
 
-> `bsqlite` (`v0.0.23`) does not yet support `tokenize='trigram'` or SQL `bm25()`. `bctx` uses FTS5 `unicode61` for candidate indexing and computes Okapi BM25 (`k1=1.2, b=0.75`), trigram overlap, and ref-count boosting in `src/tools.blood`.
+> `bsqlite` does not yet support `tokenize='trigram'`. `bctx` uses FTS5 `unicode61` for candidate indexing and computes Okapi BM25 (`k1=1.2, b=0.75`), trigram overlap, and ref-count boosting in `src/tools.blood`.
